@@ -52,4 +52,8 @@ pub struct EcSnapshot {
     pub power_mode: Option<EcPowerMode>,
     pub fan_mode: Option<EcFanMode>,
     pub fan_offset_percent: Option<u8>,
+    pub battery_percent: Option<u8>,
+    pub battery_voltage_mv: Option<u16>,
+    pub ac_online: Option<bool>,
+    pub battery_charging: Option<bool>,
 }

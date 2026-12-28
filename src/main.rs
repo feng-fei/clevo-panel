@@ -277,25 +277,50 @@ impl eframe::App for App {
             card(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("电池").size(12.0).color(MUTED));
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} / {}",
-                            snapshot.battery_model.clone().unwrap_or_else(|| "—".into()),
-                            snapshot
-                                .battery_chemistry
-                                .clone()
-                                .unwrap_or_else(|| "—".into())
-                        ))
-                        .strong(),
-                    );
+                    let mut parts: Vec<String> = Vec::new();
+                    if let Some(model) = &snapshot.battery_model {
+                        parts.push(model.clone());
+                    }
+                    if let Some(chem) = &snapshot.battery_chemistry {
+                        parts.push(chem.clone());
+                    }
+                    if let Some(pct) = snapshot.battery_percent {
+                        parts.push(format!("{pct}%"));
+                    }
+                    if let Some(mv) = snapshot.battery_voltage_mv {
+                        parts.push(format!("{:.2} V", mv as f32 / 1000.0));
+                    }
+                    let power = match (snapshot.ac_online, snapshot.battery_charging) {
+                        (Some(true), Some(true)) => Some("已接通电源 · 充电中"),
+                        (Some(true), Some(false)) => Some("已接通电源"),
+                        (Some(false), _) => Some("电池供电"),
+                        _ => None,
+                    };
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("电池").size(12.0).color(MUTED));
+                        ui.label(
+                            egui::RichText::new(if parts.is_empty() {
+                                "—".into()
+                            } else {
+                                parts.join(" · ")
+                            })
+                            .strong(),
+                        );
+                        if let Some(power) = power {
+                            ui.label(egui::RichText::new(power).size(12.0).color(MUTED));
+                        }
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let level = snapshot
-                            .kb_brightness
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "—".into());
-                        ui.label(egui::RichText::new(format!("背光 {level}")).color(TEXT));
-                        ui.label(egui::RichText::new("键盘背光").size(12.0).color(MUTED));
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("键盘背光").size(12.0).color(MUTED));
+                            let level = snapshot
+                                .kb_brightness
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "—".into());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new(format!("背光 {level}")).color(TEXT));
+                            });
+                        });
                     });
                 });
             });

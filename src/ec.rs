@@ -6,6 +6,7 @@
 //! exposed: no arbitrary EC address or module can be selected over IPC.
 
 use crate::types::{EcFanMode, EcPowerMode, EcSnapshot};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::{w, BSTR, PCWSTR};
@@ -407,6 +408,32 @@ impl Wmi {
     }
 }
 
+fn power_status() -> (Option<bool>, Option<bool>) {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut status) }.is_err() {
+        return (None, None);
+    }
+    let ac = match status.ACLineStatus {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    let charging = match status.BatteryFlag {
+        128 | 255 => None,
+        flag => Some(flag & 8 != 0),
+    };
+    (ac, charging)
+}
+
+fn fan_mode_from_ec(byte: u8) -> Option<EcFanMode> {
+    match byte {
+        0x03 => Some(EcFanMode::Auto),
+        0x01 => Some(EcFanMode::Max),
+        0x02 | 0x05 => Some(EcFanMode::MaxQ),
+        _ => None,
+    }
+}
+
 fn read_ec_snapshot(ec: &Ec) -> Result<EcSnapshot, ()> {
     let cpu_temp = ec.read_byte(0x07).ok();
     let secondary_temp = ec.read_byte(0xFC).ok();
@@ -421,6 +448,17 @@ fn read_ec_snapshot(ec: &Ec) -> Result<EcSnapshot, ()> {
         _ => None,
     };
     let fan_mode_byte = ec.read_byte(0xE0).ok();
+    let battery_percent = ec
+        .read_byte(0x38)
+        .ok()
+        .filter(|&p| p <= 100);
+    let battery_voltage_mv = match (ec.read_byte(0x32), ec.read_byte(0x33)) {
+        (Ok(lo), Ok(hi)) => {
+            let mv = u16::from_le_bytes([lo, hi]);
+            (5_000..=25_000).contains(&mv).then_some(mv)
+        }
+        _ => None,
+    };
     let battery_model = ec.read_ascii(0x52, 8);
     let battery_chemistry = ec.read_ascii(0x5E, 8);
     let rpm = |raw: u16| (raw > 0).then(|| (2_156_220u32 / raw as u32).min(20_000));
@@ -438,8 +476,12 @@ fn read_ec_snapshot(ec: &Ec) -> Result<EcSnapshot, ()> {
         battery_chemistry,
         kb_brightness: None,
         power_mode: None,
-        fan_mode: None,
+        fan_mode: fan_mode_from_ec(fan_mode_byte.unwrap_or(0xFF)),
         fan_offset_percent: None,
+        battery_percent,
+        battery_voltage_mv,
+        ac_online: None,
+        battery_charging: None,
     })
 }
 
@@ -452,6 +494,9 @@ pub fn snapshot() -> EcSnapshot {
         }),
         Err(()) => EcSnapshot::default(),
     };
+    let (ac, charging) = power_status();
+    snapshot.ac_online = ac;
+    snapshot.battery_charging = charging;
     if snapshot.available {
         if let Ok(wmi) = Wmi::open() {
             if let Ok(Some(level)) = wmi.invoke("GetWhiteLedKB", None, "Data") {
@@ -460,7 +505,9 @@ pub fn snapshot() -> EcSnapshot {
         }
         let last = last_applied();
         snapshot.power_mode = last.power_mode;
-        snapshot.fan_mode = last.fan_mode;
+        if snapshot.fan_mode.is_none() {
+            snapshot.fan_mode = last.fan_mode;
+        }
         snapshot.fan_offset_percent = last.fan_offset_percent;
     }
     snapshot
