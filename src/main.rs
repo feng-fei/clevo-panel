@@ -4,6 +4,7 @@
 mod audio;
 mod ec;
 mod extra;
+mod hotkeys;
 mod net;
 mod overclock;
 mod sbconnect;
@@ -295,6 +296,7 @@ impl App {
         setup_theme(&cc.egui_ctx);
         ec::restore_last();
         tray::start();
+        hotkeys::start();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (tx, rx) = mpsc::channel::<Command>();
         let worker_shared = shared.clone();
@@ -5062,6 +5064,25 @@ impl App {
                 active_names.join(" / ")
             };
             kv_block(ui, "已连接网卡", &names_txt, TEXT);
+        });
+        ui.add_space(10.0);
+
+        card(ui, |ui| {
+            card_header(ui, "快捷键监听（CLEVO_EVENT）", Some("用户态 WMI"), ACCENT);
+            ui.add_space(4.0);
+            kv_row(
+                ui,
+                "监听状态",
+                if hotkeys::enabled() { "运行中" } else { "已暂停" },
+                if hotkeys::enabled() { GOOD } else { MUTED },
+            );
+            let last = hotkeys::last_event().unwrap_or_else(|| "—".into());
+            kv_row(ui, "最近事件", &last, TEXT);
+            ui.label(
+                egui::RichText::new("直接监听固件 CLEVO_EVENT WMI 事件，不依赖原厂 HotkeyService/HkeyTray 常驻程序：支持电源模式循环、风扇模式（Auto/Max/MAX-Q）、触控板开关、摄像头开关、键盘背光、显示切换等；亮度/音量/静音等标准键由 Windows 处理。")
+                    .size(11.5)
+                    .color(MUTED),
+            );
         });
         ui.add_space(10.0);
 
