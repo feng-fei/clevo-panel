@@ -125,11 +125,17 @@ fn load_cjk_font(ctx: &egui::Context) {
 
 fn setup_theme(ctx: &egui::Context) {
     load_cjk_font(ctx);
+    ctx.set_theme(egui::ThemePreference::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG;
     visuals.window_fill = BG;
     visuals.override_text_color = Some(TEXT);
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, STROKE);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
     visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(31, 41, 56);
     visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(31, 41, 56);
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, STROKE);
@@ -192,7 +198,10 @@ impl eframe::App for App {
             )
         };
         let tx = self.tx.clone();
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let panel = egui::Frame::central_panel(&ctx.style())
+            .fill(BG)
+            .inner_margin(egui::Margin::same(22));
+        egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -322,7 +331,7 @@ impl eframe::App for App {
             });
             ui.add_space(8.0);
 
-            section(ui, "风扇模式与水偏移", &mut |ui: &mut egui::Ui| {
+            section(ui, "风扇模式与偏移", &mut |ui: &mut egui::Ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (mode, name) in [
                         (EcFanMode::Auto, "自动"),
