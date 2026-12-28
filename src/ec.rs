@@ -11,6 +11,8 @@ use crate::types::{
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::mem::ManuallyDrop;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -1231,58 +1233,35 @@ impl Wmi {
 
     fn set_monitor_brightness(&self, level: u8) -> Result<(), ()> {
         let level = level.min(100);
-        unsafe {
-            let instance =
-                self.query_first("SELECT * FROM WmiMonitorBrightnessMethods").ok_or(())?;
-            let mut path_var = VARIANT::default();
-            instance
-                .Get(&BSTR::from("__PATH"), 0, &mut path_var, None, None)
-                .map_err(|_| ())?;
-            if path_var.vt() != VT_BSTR {
-                return Err(());
-            }
-            let path = BSTR::try_from(&path_var).map_err(|_| ())?;
-            if path.is_empty() {
-                return Err(());
-            }
-            let mut class: Option<IWbemClassObject> = None;
-            self.services
-                .GetObject(
-                    &BSTR::from("WmiMonitorBrightnessMethods"),
-                    WBEM_GENERIC_FLAG_TYPE(0),
-                    None,
-                    Some(&mut class),
-                    None,
-                )
-                .map_err(|_| ())?;
-            let class = class.ok_or(())?;
-            let method = BSTR::from("WmiSetBrightness");
-            let mut in_sig: Option<IWbemClassObject> = None;
-            let mut out_sig: Option<IWbemClassObject> = None;
-            class
-                .GetMethod(&method, 0, &mut in_sig, &mut out_sig)
-                .map_err(|_| ())?;
-            let sig = in_sig.ok_or(())?;
-            let params = sig.SpawnInstance(0).map_err(|_| ())?;
-            params
-                .Put(&BSTR::from("Timeout"), 0, &VARIANT::from(0u32), 0)
-                .map_err(|_| ())?;
-            params
-                .Put(&BSTR::from("Brightness"), 0, &VARIANT::from(level), 0)
-                .map_err(|_| ())?;
-            let mut out_params: Option<IWbemClassObject> = None;
-            self.services
-                .ExecMethod(
-                    &path,
-                    &method,
-                    WBEM_GENERIC_FLAG_TYPE(0),
-                    None,
-                    Some(&params),
-                    Some(&mut out_params),
-                    None,
-                )
-                .map_err(|_| ())?;
+        // WMI COM's instance-path invocation is unreliable for this root\wmi class
+        // (__PATH is empty under this provider), so use the same CIM call that
+        // was verified on the target laptop. Never blocks the UI thread because
+        // this runs on the EC worker thread.
+        let script = format!(
+            "$ErrorActionPreference='Stop'; try {{ $m = Get-CimInstance -Namespace root\\wmi -ClassName WmiMonitorBrightnessMethods | Select-Object -First 1; if(-not $m) {{ exit 2 }}; $null = Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{{ Timeout = [uint32]0; Brightness = [byte]{level} }}; exit 0 }} catch {{ exit 3 }}"
+        );
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .map_err(|_| ())?;
+        if status.success() {
             Ok(())
+        } else {
+            Err(())
         }
     }
 
@@ -1574,23 +1553,28 @@ impl<'a> EcCache<'a> {
     }
 
     fn read_ascii(&mut self, start: u8, len: u8) -> Option<String> {
-        let mut out = String::new();
-        let mut ok = true;
-        for addr in start..start.saturating_add(len) {
-            match self.read(addr) {
-                Ok(0) => break,
-                Ok(b) if (0x20..=0x7E).contains(&b) => out.push(b as char),
-                _ => {
-                    ok = false;
-                    break;
+        let end = start.saturating_add(len);
+        for _ in 0..4 {
+            let mut out = String::new();
+            let mut ok = true;
+            for addr in start..end {
+                match self.read(addr) {
+                    Ok(0) => break,
+                    Ok(b) if (0x20..=0x7E).contains(&b) => out.push(b as char),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
                 }
             }
+            let trimmed = out.trim().to_string();
+            // A short fragment like "GE" means a mid-string EC glitch; retry.
+            if ok && trimmed.len() >= 3 {
+                return Some(trimmed);
+            }
+            self.values.retain(|&(a, _)| a < start || a >= end);
         }
-        if !ok {
-            return None;
-        }
-        let trimmed = out.trim().to_string();
-        (!trimmed.is_empty()).then_some(trimmed)
+        None
     }
 
     fn read_known(&mut self) -> Vec<(u8, u8)> {
