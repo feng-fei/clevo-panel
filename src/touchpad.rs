@@ -39,6 +39,136 @@ use windows::Win32::System::Registry::{
     RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ,
 };
 
+const SPI_GETTOUCHPADPARAMETERS: u32 = 0x00AE;
+const SPI_SETTOUCHPADPARAMETERS: u32 = 0x00AF;
+const SPIF_UPDATEINIFILE: u32 = 0x01;
+const SPIF_SENDCHANGE: u32 = 0x02;
+const TOUCHPAD_PARAMETERS_VERSION_1: u32 = 1;
+
+#[link(name = "user32")]
+extern "system" {
+    fn SystemParametersInfoW(
+        uiaction: u32,
+        uiparam: u32,
+        pvparam: *mut c_void,
+        fwinini: u32,
+    ) -> i32;
+}
+
+/// Win32 TOUCHPAD_PARAMETERS (Windows 11 24H2+, build 26100+).
+/// Bit layout per winuser.h: two 32-bit bitfields after legacyTouchpadFeatures.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct TouchpadParameters {
+    version_number: u32,
+    max_supported_contacts: u32,
+    legacy_touchpad_features: u32,
+    /// bit0 touchpadPresent, bit1 legacyTouchpadPresent, bit2 externalMousePresent,
+    /// bit3 touchpadEnabled, bit4 touchpadActive, bit5 feedbackSupported,
+    /// bit6 clickForceSupported, bits7..31 reserved.
+    status_bits: u32,
+    /// bit0 allowActiveWhenMousePresent, bit1 feedbackEnabled, bit2 tapEnabled,
+    /// bit3 tapAndDragEnabled, bit4 twoFingerTapEnabled, bit5 rightClickZoneEnabled,
+    /// bit6 mouseAccelSettingHonored, bit7 panEnabled, bit8 zoomEnabled,
+    /// bit9 scrollDirectionReversed, bits10..31 reserved.
+    user_bits: u32,
+    sensitivity_level: u32,
+    cursor_speed: u32,
+    feedback_intensity: u32,
+    click_force_sensitivity: u32,
+    right_click_zone_width: u32,
+    right_click_zone_height: u32,
+}
+
+fn touchpad_parameters_get() -> Option<TouchpadParameters> {
+    let mut params = TouchpadParameters {
+        version_number: TOUCHPAD_PARAMETERS_VERSION_1,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETTOUCHPADPARAMETERS,
+            size_of::<TouchpadParameters>() as u32,
+            (&mut params as *mut TouchpadParameters).cast(),
+            0,
+        )
+    };
+    if ok != 0 && params.version_number != 0 {
+        Some(params)
+    } else {
+        None
+    }
+}
+
+fn touchpad_parameters_set(params: &mut TouchpadParameters) -> Result<(), u32> {
+    params.version_number = TOUCHPAD_PARAMETERS_VERSION_1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_SETTOUCHPADPARAMETERS,
+            size_of::<TouchpadParameters>() as u32,
+            (params as *mut TouchpadParameters).cast(),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32)
+    }
+}
+
+fn ptp_bit(params: &TouchpadParameters, key: &str) -> Option<(bool, u32)> {
+    // Returns (is_user_bits, bit index)
+    let bit = match key {
+        "LeaveOnWithMouse" => (false, 0),
+        "TapsEnabled" => (false, 2),
+        "TapAndDrag" => (false, 3),
+        "TwoFingerTapEnabled" => (false, 4),
+        "RightClickZoneEnabled" => (false, 5),
+        "PanEnabled" => (false, 7),
+        "ZoomEnabled" => (false, 8),
+        "ScrollDirection" => (false, 9),
+        _ => {
+            let _ = params;
+            return None;
+        }
+    };
+    Some(bit)
+}
+
+fn ptp_value(params: &TouchpadParameters, key: &str) -> Option<i32> {
+    if key == "AAPThreshold" {
+        return Some(params.sensitivity_level as i32);
+    }
+    if key == "CursorSpeed" {
+        return Some(params.cursor_speed as i32);
+    }
+    let (word, bit) = ptp_bit(params, key)?;
+    let bits = if word { params.user_bits } else { params.user_bits };
+    let _ = word;
+    Some(((bits >> bit) & 1) as i32)
+}
+
+fn ptp_set_value(params: &mut TouchpadParameters, key: &str, value: i32) -> bool {
+    if key == "AAPThreshold" {
+        params.sensitivity_level = value as u32;
+        return true;
+    }
+    if key == "CursorSpeed" {
+        params.cursor_speed = value as u32;
+        return true;
+    }
+    let Some((_word, bit)) = ptp_bit(params, key) else {
+        return false;
+    };
+    if value != 0 {
+        params.user_bits |= 1u32 << bit;
+    } else {
+        params.user_bits &= !(1u32 << bit);
+    }
+    true
+}
+
 const SYN_VENDOR_ID: u16 = 0x06CB;
 const SYN_PRODUCT_ID: u16 = 0x000F;
 const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
@@ -370,12 +500,19 @@ pub fn probe() -> TouchpadInfo {
     info.legacy_mouse_collection_ignored =
         reg_read_dword(HKEY_LOCAL_MACHINE, PTP_IGNORED_MICE_KEY, PTP_LEGACY_MOUSE_ID).is_some();
 
+    let live_ptp = touchpad_parameters_get();
     for (key, min, max) in PTP_WRITABLE_SPECS {
-        if let Some(v) = reg_read_dword(HKEY_CURRENT_USER, PTP_KEY, key) {
+        let live = live_ptp.as_ref().and_then(|p| ptp_value(p, key));
+        let v = live.map(|x| x as u32).or_else(|| reg_read_dword(HKEY_CURRENT_USER, PTP_KEY, key));
+        if let Some(v) = v {
             info.ptp_settings.push(TouchpadSetting {
                 key: (*key).to_string(),
                 value: v as i32,
-                source: format!("HKCU\\{PTP_KEY}"),
+                source: if live.is_some() {
+                    "SystemParametersInfo(SPI_GETTOUCHPADPARAMETERS)".to_string()
+                } else {
+                    format!("HKCU\\{PTP_KEY}")
+                },
                 writable: true,
                 min: *min,
                 max: *max,
@@ -506,6 +643,36 @@ pub fn set_setting(key: &str, value: i32) -> Result<(), String> {
     if value < min || value > max {
         return Err(format!("{key} 的合法范围为 {min}..={max}（收到 {value}）"));
     }
+
+    // Preferred path (Windows 11 24H2+, build 26027+): change the live PTP settings
+    // through SystemParametersInfo. Registry writes alone are cached by the shell/HID
+    // stack and do not take effect until the next sign-in or reboot.
+    if let Some(original) = touchpad_parameters_get() {
+        let mut next = original;
+        if !ptp_set_value(&mut next, key, value) {
+            return Err(format!("不支持写入的触摸板设置：{key}"));
+        }
+        touchpad_parameters_set(&mut next)
+            .map_err(|e| format!("SystemParametersInfo 写入 {key} 失败（Win32 错误 {e}）"))?;
+        let readback = touchpad_parameters_get();
+        let live = readback.as_ref().and_then(|p| ptp_value(p, key));
+        if live == Some(value) {
+            return Ok(());
+        }
+        // Try to restore original through the same API, then fall back to registry.
+        let mut restore = original;
+        let _ = touchpad_parameters_set(&mut restore);
+        if readback.is_some() {
+            return Err(format!(
+                "{key} 回读校验失败（期望 {value}，实际 {}），已恢复原值 {}",
+                live.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+                ptp_value(&original, key).unwrap_or(0)
+            ));
+        }
+    }
+
+    // Fallback for older Windows builds without SPI_{GET,SET}TOUCHPADPARAMETERS:
+    // write HKCU with read-back verification and restore on mismatch.
     let original = reg_read_dword(HKEY_CURRENT_USER, PTP_KEY, key)
         .ok_or_else(|| format!("未找到当前用户的 PTP 设置 {key}，拒绝创建新值"))?;
     let subkey_w = wide(PTP_KEY);

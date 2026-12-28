@@ -404,7 +404,7 @@ impl App {
                                     | Command::SbSetProfile(_)
                                     | Command::SbLaunch
                             );
-                            let refresh_touchpad = matches!(&command, Command::TouchpadSetting { .. });
+                            let refresh_touchpad = matches!(&command, Command::TouchpadSetting { .. } | Command::Touchpad(_));
                             let refresh_fingerprint = matches!(
                                 &command,
                                 Command::RefreshFingerprint | Command::StartBiometricService
