@@ -17,7 +17,8 @@ Standalone Windows hardware control center for Clevo laptops (tested on Terrans 
 - **性能调优** — **CPU tuning**: PL1/PL2 power limits (MSR `0x610`), 1–6 active-core turbo ratio limits (MSR `0x1AD`), core voltage offset via OC Mailbox (MSR `0x150`, runtime-probed); **GPU tuning**: NVML core/memory clock offsets with conservative OEM caps (core −200..+700 MHz, memory −300..+300 MHz), apply/reset, session-only with warnings.
 - **散热风扇** — fan modes (Auto / Max / Silent / MAX-Q), fan speed offset 0–100%, custom 4-point CPU/GPU fan curves with live curve preview and restore-default.
 - **键盘背光** — three-zone RGB colors, lighting modes, five brightness levels and backlight sleep timeout.
-- **屏幕与外设** — display brightness (WMI), screen off, display resolution/refresh-rate mode switching, adaptive brightness and AC/DC brightness, WiFi/Bluetooth radio switches (Windows Radio API), **audio output volume/mute/default device + active playback device list**, **Sound Blaster Connect SBX master switch / profiles / launch**, touchpad/camera/left-Win switches and panel info.
+- **屏幕与外设** — display brightness (WMI), screen off, display resolution/refresh-rate mode switching, adaptive brightness and AC/DC brightness, WiFi/Bluetooth radio switches (Windows Radio API), touchpad/camera/left-Win switches and panel info.
+- **音频** — default playback device and active device list, volume 0–100%, mute toggle, and Sound Blaster Connect SBX master switch / profiles / launch.
 - **硬件与 I2C** — CPU/board/BIOS/GPU/RAM module inventory, display identification, **network adapters with status/link speed/MAC/IP/DNS/SSID/traffic and enable/disable control**, SMBus/I2C controller and touchpad topology, Clevo firmware capability (read-only), EC register table and fan curve table.
 - **诊断** — EC/PawnIO/WMI status, CPU/GPU tuning status, radio/display status, persistence location and copyable diagnostic report.
 

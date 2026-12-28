@@ -47,17 +47,19 @@ enum Page {
     Cooling,
     Keyboard,
     Display,
+    Audio,
     Hardware,
     Diagnostics,
 }
 
-const PAGES: [Page; 8] = [
+const PAGES: [Page; 9] = [
     Page::Overview,
     Page::Power,
     Page::Tuning,
     Page::Cooling,
     Page::Keyboard,
     Page::Display,
+    Page::Audio,
     Page::Hardware,
     Page::Diagnostics,
 ];
@@ -71,6 +73,7 @@ impl Page {
             Self::Cooling => "散热风扇",
             Self::Keyboard => "键盘背光",
             Self::Display => "屏幕与外设",
+            Self::Audio => "音频",
             Self::Hardware => "硬件与 I2C",
             Self::Diagnostics => "诊断",
         }
@@ -84,7 +87,8 @@ impl Page {
             Self::Cooling => "风扇模式 · 偏移 · 自定义温控曲线",
             Self::Keyboard => "三分区 RGB · 亮度档位 · 灯效 · 休眠",
             Self::Display => "屏幕亮度 · 设备开关 · 显示面板信息",
-            Self::Hardware => "平台 · 内存 · 显卡 · SMBus 拓扑 · EC 寄存器",
+            Self::Audio => "音量与静音 · 默认播放设备 · Sound Blaster Connect",
+            Self::Hardware => "平台 · 内存 · 显卡 · 网卡 · SMBus 拓扑 · EC 寄存器",
             Self::Diagnostics => "运行状态 · 诊断报告导出 · 注意事项",
         }
     }
@@ -3892,7 +3896,15 @@ impl App {
             }
         });
         ui.add_space(10.0);
+    }
 
+    fn page_audio(
+        &mut self,
+        ui: &mut egui::Ui,
+        pending: bool,
+        tx: &Sender<Command>,
+        shared: &Shared,
+    ) {
         let audio = &shared.audio;
         card(ui, |ui| {
             card_header(
@@ -5991,6 +6003,7 @@ impl eframe::App for App {
                         Page::Cooling => self.page_cooling(ui, &snapshot, pending, &tx),
                         Page::Keyboard => self.page_keyboard(ui, &snapshot, pending, &tx),
                         Page::Display => self.page_display(ui, &snapshot, pending, &tx, &view),
+                        Page::Audio => self.page_audio(ui, pending, &tx, &view),
                         Page::Hardware => {
                             Self::page_hardware(ui, &snapshot, pending, &tx, &view)
                         }
