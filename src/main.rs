@@ -10,6 +10,7 @@ mod net;
 mod overclock;
 mod sbconnect;
 mod sysctl;
+mod touchpad;
 mod tray;
 mod types;
 mod xtu;
@@ -137,6 +138,7 @@ enum Command {
     AdaptiveBrightness(bool),
     BrightnessAcDc { ac: u8, dc: u8 },
     ChargeLimit { enabled: bool, start: u8, stop: u8 },
+    TouchpadSetting { key: String, value: i32 },
     CpuPowerLimits { pl1: u32, pl2: u32 },
     CpuPowerLimitsReset,
     CpuVoltage(i32),
@@ -192,6 +194,7 @@ impl Command {
                 start,
                 stop,
             } => ec::set_charge_limit(enabled, start, stop),
+            Self::TouchpadSetting { key, value } => touchpad::set_setting(&key, value),
             Self::CpuPowerLimits { pl1, pl2 } => xtu::set_power_limits(pl1, pl2),
             Self::CpuPowerLimitsReset => xtu::reset_power_limits(),
             Self::CpuVoltage(mv) => xtu::set_voltage_offset_mv(mv),
@@ -231,6 +234,7 @@ struct Shared {
     audio: audio::AudioInfo,
     net: Vec<net::NetAdapter>,
     bluetooth: Vec<bluetooth::BluetoothDevice>,
+    touchpad: touchpad::TouchpadInfo,
     sb: sbconnect::SbConnectInfo,
 }
 
@@ -343,11 +347,13 @@ impl App {
                 let net_adapters = net::adapters();
                 let bluetooth_devices = bluetooth::devices();
                 let sb_info = sbconnect::probe();
+                let touchpad_info = touchpad::probe();
                 {
                     let mut s = lock_shared(&worker_shared);
                     s.audio = audio_info;
                     s.net = net_adapters;
                     s.bluetooth = bluetooth_devices;
+                    s.touchpad = touchpad_info;
                     s.sb = sb_info;
                 }
                 loop {
@@ -358,6 +364,7 @@ impl App {
                         refresh_audio,
                         refresh_net,
                         refresh_sb,
+                        refresh_touchpad,
                     ) = match rx.recv_timeout(Duration::from_secs(2)) {
                         Ok(command) => {
                             {
@@ -388,6 +395,7 @@ impl App {
                                     | Command::SbSetProfile(_)
                                     | Command::SbLaunch
                             );
+                            let refresh_touchpad = matches!(&command, Command::TouchpadSetting { .. });
                             let result = command.apply();
                             std::thread::sleep(Duration::from_millis(180));
                             (
@@ -397,10 +405,11 @@ impl App {
                                 refresh_audio,
                                 refresh_net,
                                 refresh_sb,
+                                refresh_touchpad,
                             )
                         }
                         Err(RecvTimeoutError::Timeout) => {
-                            (None, false, false, false, false, false)
+                            (None, false, false, false, false, false, false)
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
@@ -439,6 +448,11 @@ impl App {
                     } else {
                         None
                     };
+                    let refreshed_touchpad = if refresh_touchpad {
+                        Some(touchpad::probe())
+                    } else {
+                        None
+                    };
                     let xtu_info = xtu::refresh();
                     {
                         let mut s = lock_shared(&worker_shared);
@@ -464,6 +478,9 @@ impl App {
                         }
                         if let Some(sb) = refreshed_sb {
                             s.sb = sb;
+                        }
+                        if let Some(tp) = refreshed_touchpad {
+                            s.touchpad = tp;
                         }
                         if let Some(result) = applied {
                             s.pending = false;
@@ -3629,6 +3646,116 @@ impl App {
             });
             if clicked && !pending {
                 let _ = tx.send(Command::LeftWin(!lw.unwrap_or(false)));
+            }
+        });
+        ui.add_space(10.0);
+
+        let tp = &shared.touchpad;
+        card(ui, |ui| {
+            let tp_right = format!(
+                "{} · 最大 {}/5 指",
+                clean_field(&tp.driver_version),
+                tp.max_contacts.unwrap_or(0)
+            );
+            card_header(ui, "触控板（Precision Touchpad）", Some(tp_right.as_str()), ACCENT);
+            ui.add_space(4.0);
+            if !tp.available {
+                ui.label(egui::RichText::new("未检测到 Synaptics 触控板").size(12.5).color(WARN));
+            } else {
+                kv_row(ui, "设备", &clean_field(&tp.device_name), TEXT);
+                kv_row(
+                    ui,
+                    "驱动",
+                    &format!(
+                        "{} {} · {}",
+                        clean_field(&tp.driver_provider),
+                        clean_field(&tp.driver_version),
+                        clean_field(&tp.driver_date)
+                    ),
+                    TEXT,
+                );
+                kv_row(
+                    ui,
+                    "Precision Touchpad",
+                    if tp.ptp_supported {
+                        if tp.ptp_enabled.unwrap_or(false) { "已启用" } else { "已关闭" }
+                    } else { "不支持" },
+                    if tp.ptp_supported && tp.ptp_enabled.unwrap_or(false) { GOOD } else { WARN },
+                );
+                let caps = format!(
+                    "Usage 0x{:02X}/0x{:02X} · 报告 ID {} · {} 字节 · {} 指",
+                    tp.hid_usage_page.unwrap_or(0),
+                    tp.hid_usage.unwrap_or(0),
+                    tp.report_id.unwrap_or(0),
+                    tp.input_report_len.unwrap_or(0),
+                    tp.max_contacts.unwrap_or(0)
+                );
+                kv_row(ui, "HID 多点触控", &caps, TEXT);
+                let fw = tp.firmware_version.map(|v| v.to_string()).unwrap_or_else(|| "—".into());
+                let sn = tp.serial_number.clone().unwrap_or_else(|| "—".into());
+                kv_row(ui, "固件 / 序列号", &format!("{} / {}", fw, sn), TEXT);
+                ui.add_space(8.0);
+                let val_of = |key: &str| {
+                    tp.ptp_settings
+                        .iter()
+                        .find(|s| s.key == key)
+                        .map(|s| s.value)
+                };
+                let bool_items = [
+                    ("TapsEnabled", "轻点单击"),
+                    ("TapAndDrag", "轻点拖动"),
+                    ("TwoFingerTapEnabled", "双指轻点右键"),
+                    ("ZoomEnabled", "双指缩放"),
+                    ("PanEnabled", "双指滚动"),
+                    ("RightClickZoneEnabled", "右下角右键区"),
+                    ("LeaveOnWithMouse", "外接鼠标时保持启用"),
+                    ("ScrollDirection", "反转滚动方向"),
+                ];
+                ui.label(egui::RichText::new("Windows Precision Touchpad 设置").size(12.0).color(MUTED));
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (key, label) in bool_items {
+                        let on = val_of(key).unwrap_or(0) != 0;
+                        if chip(ui, &format!("{label}: {}", if on { "开" } else { "关" }), on).clicked()
+                            && !pending
+                        {
+                            let _ = tx.send(Command::TouchpadSetting {
+                                key: key.to_string(),
+                                value: if on { 0 } else { 1 },
+                            });
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("灵敏度").size(12.0).color(MUTED));
+                    for v in 0..=4i32 {
+                        let on = val_of("AAPThreshold") == Some(v);
+                        if chip(ui, &format!("{}", v + 1), on).clicked() && !pending {
+                            let _ = tx.send(Command::TouchpadSetting {
+                                key: "AAPThreshold".to_string(),
+                                value: v,
+                            });
+                        }
+                    }
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("光标速度").size(12.0).color(MUTED));
+                    for v in [2i32, 5, 10, 15, 20] {
+                        let on = val_of("CursorSpeed") == Some(v);
+                        if chip(ui, &format!("{v}"), on).clicked() && !pending {
+                            let _ = tx.send(Command::TouchpadSetting {
+                                key: "CursorSpeed".to_string(),
+                                value: v,
+                            });
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("结论：驱动已原生暴露 5 指 Precision Touchpad（无需替换驱动）。上述设置写入 HKCU 并读回校验；如需自定义多指手势，可在用户态用 RawInput（Usage 0x0D/0x05）解析触点，无需重写 Synaptics SMBus 驱动。")
+                        .size(11.5)
+                        .color(MUTED),
+                );
             }
         });
         ui.add_space(10.0);
