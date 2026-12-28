@@ -948,12 +948,23 @@ fn card_header(ui: &mut egui::Ui, title: &str, right: Option<&str>, dot_color: e
 }
 
 fn kv_row(ui: &mut egui::Ui, key: &str, value: &str, color: egui::Color32) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(key).size(12.5).color(MUTED));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(value).size(13.0).strong().color(color));
-        });
-    });
+    let width = ui.available_width().max(80.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.text(
+        egui::pos2(rect.left(), rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        key,
+        egui::FontId::proportional(12.5),
+        MUTED,
+    );
+    p.text(
+        egui::pos2(rect.right(), rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        value,
+        egui::FontId::proportional(13.0),
+        color,
+    );
 }
 
 fn kv_block(ui: &mut egui::Ui, key: &str, value: &str, color: egui::Color32) {
@@ -4851,7 +4862,7 @@ impl App {
         pending: bool,
         shared: &Shared,
     ) {
-        let w2 = kpi_width(ui, 2);
+        let w2 = kpi_width(ui, 4);
         ui.horizontal_wrapped(|ui| {
             kpi_tile(
                 ui,
