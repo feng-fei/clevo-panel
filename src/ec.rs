@@ -97,7 +97,7 @@ pub fn restore_last() {
                 last.fan_mode = match n {
                     0 => Some(EcFanMode::Auto),
                     1 => Some(EcFanMode::Max),
-                    3 => Some(EcFanMode::MaxQ),
+                    3 | 5 => Some(EcFanMode::MaxQ),
                     _ => None,
                 };
             }

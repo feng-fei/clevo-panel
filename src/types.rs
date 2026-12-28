@@ -31,7 +31,7 @@ impl EcFanMode {
         match self {
             Self::Auto => 0,
             Self::Max => 1,
-            Self::MaxQ => 3,
+            Self::MaxQ => 5,
         }
     }
 }
