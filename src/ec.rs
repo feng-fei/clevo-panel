@@ -1802,8 +1802,17 @@ pub fn snapshot() -> EcSnapshot {
         }
         let last = last_applied();
         snapshot.power_mode = last.power_mode;
-        if snapshot.fan_mode.is_none() {
-            snapshot.fan_mode = last.fan_mode;
+        // EC 0xE0 occasionally returns transient/glitch bytes that map to the
+        // wrong fan mode (making the UI jump between Auto and MAX-Q). Treat the
+        // last explicitly-applied / restored mode as authoritative; only seed
+        // it from the EC reading on the very first run when no saved state exists.
+        match last.fan_mode {
+            Some(mode) => snapshot.fan_mode = Some(mode),
+            None => {
+                if let Some(observed) = snapshot.fan_mode {
+                    LAST.lock().unwrap_or_else(PoisonError::into_inner).fan_mode = Some(observed);
+                }
+            }
         }
         snapshot.fan_offset_percent = last.fan_offset_percent;
     }

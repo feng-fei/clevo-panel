@@ -910,10 +910,29 @@ fn kpi_tile(
         .show(ui, |ui| {
             ui.set_min_width(width);
             ui.set_max_width(width);
-            ui.label(egui::RichText::new(label).size(12.0).color(MUTED));
-            ui.add_space(2.0);
-            ui.label(egui::RichText::new(value).size(26.0).strong().color(color));
-            ui.label(egui::RichText::new(sub).size(11.0).color(MUTED));
+            ui.set_min_height(64.0);
+            ui.set_max_height(64.0);
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(label).size(12.0).color(MUTED))
+                        .truncate(),
+                );
+                ui.add_space(1.0);
+                let value_size = if value.chars().count() > 9 { 20.0 } else { 24.0 };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(value)
+                            .size(value_size)
+                            .strong()
+                            .color(color),
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(egui::RichText::new(sub).size(11.0).color(MUTED))
+                        .truncate(),
+                );
+            });
         });
 }
 
