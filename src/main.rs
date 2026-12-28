@@ -42,6 +42,7 @@ struct App {
 
 impl App {
     fn new() -> Self {
+        ec::restore_last();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (tx, rx) = mpsc::channel::<Command>();
         let worker_shared = shared.clone();
@@ -58,6 +59,7 @@ impl App {
                                 s.message = None;
                             }
                             let result = command.apply();
+                            std::thread::sleep(Duration::from_millis(180));
                             if let Ok(mut s) = worker_shared.lock() {
                                 s.pending = false;
                                 s.message = Some(match result {
@@ -184,7 +186,6 @@ impl eframe::App for App {
                     for (mode, name) in [
                         (EcFanMode::Auto, "Auto"),
                         (EcFanMode::Max, "Max"),
-                        (EcFanMode::Silent, "Silent"),
                         (EcFanMode::MaxQ, "MAX-Q"),
                     ] {
                         let active = snapshot.fan_mode == Some(mode);

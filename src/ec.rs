@@ -58,6 +58,56 @@ fn last_applied() -> LastApplied {
     *LAST.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn state_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|p| std::path::PathBuf::from(p).join("ClevoPanel").join("state.txt"))
+}
+
+fn persist_last() {
+    let Some(path) = state_file() else { return };
+    let last = last_applied();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let power = last.power_mode.map(|m| m.code()).unwrap_or(255);
+    let fan = last.fan_mode.map(|m| m.code()).unwrap_or(255);
+    let offset = last.fan_offset_percent.unwrap_or(255);
+    let text = format!("power={power}\nfan={fan}\noffset={offset}\n");
+    let _ = std::fs::write(path, text);
+}
+
+pub fn restore_last() {
+    let Some(path) = state_file() else { return };
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let mut last = LastApplied::default();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let Ok(n) = v.trim().parse::<u8>() else { continue };
+        match k.trim() {
+            "power" => {
+                last.power_mode = match n {
+                    0 => Some(EcPowerMode::Quiet),
+                    1 => Some(EcPowerMode::PowerSaving),
+                    2 => Some(EcPowerMode::Performance),
+                    3 => Some(EcPowerMode::Entertainment),
+                    _ => None,
+                };
+            }
+            "fan" => {
+                last.fan_mode = match n {
+                    0 => Some(EcFanMode::Auto),
+                    1 => Some(EcFanMode::Max),
+                    3 => Some(EcFanMode::MaxQ),
+                    _ => None,
+                };
+            }
+            "offset" if n <= 100 => last.fan_offset_percent = Some(n),
+            _ => {}
+        }
+    }
+    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = last;
+}
+
 fn lock() -> std::sync::MutexGuard<'static, ()> {
     EC_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -120,7 +170,10 @@ impl Ec {
                 return Err(());
             }
         };
-        if unsafe { WaitForSingleObject(mutex, 2000) }.0 != 0 {
+        let wait = unsafe { WaitForSingleObject(mutex, 2000) }.0;
+        // WAIT_ABANDONED (128) is returned when a previous owner was killed;
+        // this thread still owns the mutex and must keep going.
+        if wait != 0 && wait != 128 {
             unsafe {
                 let _ = CloseHandle(mutex);
                 let _ = CloseHandle(device);
@@ -192,25 +245,23 @@ impl Ec {
     /// Majority vote over three reads; retries when a transaction glitches
     /// (the EC occasionally returns the stale data port value 0x90).
     fn read_byte(&self, addr: u8) -> Result<u8, ()> {
-        for _ in 0..8 {
-            let (a, b, c) = (
-                self.read_once(addr),
-                self.read_once(addr),
-                self.read_once(addr),
-            );
-            if let (Ok(a), Ok(b)) = (a, b) {
+        // 0x90 is the stale data-port value this EC returns when a transaction
+        // glitches (e.g. right after a WMI command). Never accept it as a result.
+        for _ in 0..12 {
+            let a = self.read_once(addr).ok().filter(|&v| v != 0x90);
+            let b = self.read_once(addr).ok().filter(|&v| v != 0x90);
+            let c = self.read_once(addr).ok().filter(|&v| v != 0x90);
+            if let (Some(a), Some(b)) = (a, b) {
                 if a == b {
                     return Ok(a);
                 }
-                if let Ok(c) = c {
-                    if b == c {
-                        return Ok(b);
-                    }
-                    if a == c {
-                        return Ok(a);
+                if let Some(c) = c {
+                    if b == c || a == c {
+                        return Ok(if b == c { b } else { a });
                     }
                 }
             }
+            std::thread::sleep(Duration::from_millis(3));
         }
         Err(())
     }
@@ -421,6 +472,7 @@ pub fn set_power_mode(mode: EcPowerMode) -> Result<(), String> {
     wmi.system_control(25, mode.code() as u32)
         .map_err(|_| "WMI control failed".to_string())?;
     LAST.lock().unwrap_or_else(PoisonError::into_inner).power_mode = Some(mode);
+    persist_last();
     Ok(())
 }
 
@@ -430,6 +482,7 @@ pub fn set_fan_mode(mode: EcFanMode) -> Result<(), String> {
     wmi.system_control(1, mode.code() as u32)
         .map_err(|_| "WMI control failed".to_string())?;
     LAST.lock().unwrap_or_else(PoisonError::into_inner).fan_mode = Some(mode);
+    persist_last();
     Ok(())
 }
 
@@ -442,6 +495,7 @@ pub fn set_fan_offset(percent: u8) -> Result<(), String> {
     let raw = ((percent as f64) * 255.0 / 100.0).round() as u32;
     wmi.system_control(14, raw).map_err(|_| "WMI control failed".to_string())?;
     LAST.lock().unwrap_or_else(PoisonError::into_inner).fan_offset_percent = Some(percent);
+    persist_last();
     Ok(())
 }
 

@@ -23,7 +23,6 @@ impl EcPowerMode {
 pub enum EcFanMode {
     Auto,
     Max,
-    Silent,
     MaxQ,
 }
 
@@ -32,8 +31,7 @@ impl EcFanMode {
         match self {
             Self::Auto => 0,
             Self::Max => 1,
-            Self::Silent => 3,
-            Self::MaxQ => 4,
+            Self::MaxQ => 3,
         }
     }
 }
