@@ -611,8 +611,17 @@ impl Wmi {
                 Some(sig) => {
                     let params = sig.SpawnInstance(0).map_err(|_| ())?;
                     if let Some(value) = data {
+                        // The firmware WMI provider is proven with a signed
+                        // 32-bit Data value for the low range; values with the
+                        // high bit set (SetKBLED subcommands) go through as a
+                        // numeric string, the same format HkeyTray uses.
+                        let variant = if value <= i32::MAX as u32 {
+                            VARIANT::from(value as i32)
+                        } else {
+                            VARIANT::from(value.to_string().as_str())
+                        };
                         params
-                            .Put(&BSTR::from("Data"), 0, &VARIANT::from(value), 0)
+                            .Put(&BSTR::from("Data"), 0, &variant, 0)
                             .map_err(|_| ())?;
                     }
                     Some(params)

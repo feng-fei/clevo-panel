@@ -18,6 +18,14 @@ const ACCENT: egui::Color32 = egui::Color32::from_rgb(64, 156, 255);
 const GOOD: egui::Color32 = egui::Color32::from_rgb(86, 201, 140);
 const WARN: egui::Color32 = egui::Color32::from_rgb(240, 173, 78);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Home,
+    Fan,
+    Keyboard,
+    Device,
+}
+
 enum Command {
     Power(EcPowerMode),
     Fan(EcFanMode),
@@ -75,6 +83,7 @@ const BLUE: [u8; 3] = [0, 0, 255];
 struct App {
     shared: Arc<Mutex<Shared>>,
     tx: Sender<Command>,
+    tab: Tab,
     fan_offset: f32,
     brightness: f32,
     brightness_dirty: bool,
@@ -135,6 +144,7 @@ impl App {
         Self {
             shared,
             tx,
+            tab: Tab::Home,
             fan_offset: 0.0,
             brightness: 0.0,
             brightness_dirty: false,
@@ -278,35 +288,66 @@ impl eframe::App for App {
             .fill(BG)
             .inner_margin(egui::Margin::same(18));
         egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Clevo EC 控制面板")
+                        .size(24.0)
+                        .strong(),
+                );
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        let (text, color) = if snapshot.available {
+                            ("EC 已连接", GOOD)
+                        } else {
+                            ("EC 不可用", WARN)
+                        };
+                        ui.label(egui::RichText::new(text).size(12.0).color(color));
+                    },
+                );
+            });
+            ui.label(
+                egui::RichText::new("独立控制 · PawnIO EC RAM + CLEVO_GET WMI")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (tab, name) in [
+                    (Tab::Home, "首页"),
+                    (Tab::Fan, "风扇与电源"),
+                    (Tab::Keyboard, "键盘 RGB"),
+                    (Tab::Device, "屏幕与设备"),
+                ] {
+                    if ui
+                        .selectable_label(
+                            self.tab == tab,
+                            egui::RichText::new(name).size(15.0),
+                        )
+                        .clicked()
+                    {
+                        self.tab = tab;
+                    }
+                }
+            });
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                if pending {
+                    ui.spinner();
+                    ui.label(egui::RichText::new("正在应用…").color(MUTED));
+                } else if let Some(message) = &message {
+                    let color = if error { WARN } else { GOOD };
+                    ui.label(egui::RichText::new(message).color(color));
+                } else {
+                    ui.label(egui::RichText::new(" ").size(12.0));
+                }
+            });
+            ui.separator();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Clevo EC 控制面板")
-                                .size(24.0)
-                                .strong(),
-                        );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                let (text, color) = if snapshot.available {
-                                    ("EC 已连接", GOOD)
-                                } else {
-                                    ("EC 不可用", WARN)
-                                };
-                                ui.label(egui::RichText::new(text).size(12.0).color(color));
-                            },
-                        );
-                    });
-                    ui.label(
-                        egui::RichText::new("独立控制 · PawnIO EC RAM + CLEVO_GET WMI")
-                            .size(12.0)
-                            .color(MUTED),
-                    );
-                    ui.add_space(8.0);
-
+                    ui.set_min_width(ui.available_width());
                     if !snapshot.available {
                         card(ui, |ui| {
                             ui.label(
@@ -316,7 +357,7 @@ impl eframe::App for App {
                         });
                         ui.add_space(8.0);
                     }
-
+                    if self.tab == Tab::Home {
                     let gap = 10.0;
                     let width = ((ui.available_width() - gap) / 2.0 - 32.0).max(150.0);
                     let temp = snapshot
@@ -493,7 +534,9 @@ impl eframe::App for App {
                         });
                     });
                     ui.add_space(gap);
+                    }
 
+                    if self.tab == Tab::Fan {
                     card(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(egui::RichText::new("电源模式").size(13.0).color(MUTED));
@@ -678,7 +721,9 @@ impl eframe::App for App {
                         });
                     });
                     ui.add_space(8.0);
+                    }
 
+                    if self.tab == Tab::Keyboard {
                     card(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
@@ -857,7 +902,9 @@ impl eframe::App for App {
                         });
                     });
                     ui.add_space(8.0);
+                    }
 
+                    if self.tab == Tab::Device {
                     card(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(egui::RichText::new("屏幕与设备").size(13.0).color(MUTED));
@@ -936,17 +983,8 @@ impl eframe::App for App {
                             }
                         });
                     });
+                    }
 
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if pending {
-                            ui.spinner();
-                            ui.label(egui::RichText::new("正在应用…").color(MUTED));
-                        } else if let Some(message) = message {
-                            let color = if error { WARN } else { GOOD };
-                            ui.label(egui::RichText::new(message).color(color));
-                        }
-                    });
                     ui.add_space(6.0);
                 });
         });
@@ -1009,8 +1047,8 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([640.0, 920.0])
-            .with_min_inner_size([560.0, 700.0])
+            .with_inner_size([640.0, 840.0])
+            .with_min_inner_size([560.0, 640.0])
             .with_title("Clevo EC Panel"),
         ..Default::default()
     };
