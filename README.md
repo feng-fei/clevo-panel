@@ -1,13 +1,36 @@
-# clevo-panel
+# Clevo Control Center
 
-Standalone Windows control panel for Clevo EC monitoring and controls (PawnIO EC RAM + CLEVO_GET WMI).
+Standalone Windows hardware control center for Clevo laptops (tested on Terrans Force T1000 / i7-8750H / GTX 1070 Max-Q), built with Rust + egui. It uses PawnIO (EC RAM + Intel MSR), the Clevo `CLEVO_GET` ACPI-WMI interface, NVML and standard Windows APIs.
 
-Features:
-- EC status: CPU/secondary temperatures, CPU/GPU fan RPM and duty, battery model/chemistry, white keyboard backlight
-- Power modes: Quiet / Power saving / Entertainment / Performance
-- Fan modes: Auto / Max / Silent / MAX-Q, fan speed offset 0-100%
-- White keyboard backlight levels 0-3
+## Pages
 
-Requires administrator rights (auto-elevates on start), the PawnIO driver/service, and Clevo CLEVO_GET WMI.
+- **总览** — live CPU/GPU temperatures, clocks, power, voltage and utilization; CPU/GPU fan RPM and duty; memory usage; battery/power source; rolling temperature/fan charts; hardware summary.
+- **电源管理** — Clevo power modes (Quiet / Power Saving / Entertainment / Performance), battery health and charge details, **FlexiCharger battery charge thresholds** (start/stop %, full-charge mode), Windows power mode overlay and power plan, S3 sleep and workstation lock.
+- **性能调优** — **CPU tuning**: PL1/PL2 power limits (MSR `0x610`), 1–6 active-core turbo ratio limits (MSR `0x1AD`), core voltage offset via OC Mailbox (MSR `0x150`, runtime-probed); **GPU tuning**: NVML core/memory clock offsets with conservative OEM caps (core −200..+700 MHz, memory −300..+300 MHz), apply/reset, session-only with warnings.
+- **散热风扇** — fan modes (Auto / Max / Silent / MAX-Q), fan speed offset 0–100%, custom 4-point CPU/GPU fan curves with live curve preview and restore-default.
+- **键盘背光** — three-zone RGB colors, lighting modes, five brightness levels and backlight sleep timeout.
+- **屏幕与外设** — display brightness (WMI), screen off, display resolution/refresh-rate mode switching, adaptive brightness and AC/DC brightness, WiFi/Bluetooth radio switches (Windows Radio API), touchpad/camera/left-Win switches and panel info.
+- **硬件与 I2C** — CPU/board/BIOS/GPU/RAM module inventory, display identification, SMBus/I2C controller and touchpad topology, Clevo firmware capability (read-only), EC register table and fan curve table.
+- **诊断** — EC/PawnIO/WMI status, CPU/GPU tuning status, radio/display status, persistence location and copyable diagnostic report.
 
-`LpcACPIEC.bin` from PawnIO.Modules 0.2.12 (signed, unmodified, LGPL-2.1-or-later, see `modules/COPYING`).
+## Requirements
+
+- Windows 10/11 x64, administrator rights (the app auto-elevates on start).
+- PawnIO driver/service installed.
+- Clevo `CLEVO_GET` ACPI-WMI interface (power/fan/RGB/switch/FlexiCharger controls and battery design capacity).
+- NVIDIA NVML for GPU telemetry and clock-offset overclocking (optional; unsupported GPUs show an explanation).
+
+## Modules and provenance
+
+- `modules/LpcACPIEC.bin` — PawnIO LpcACPIEC module from PawnIO.Modules 0.2.12 (signed, unmodified, LGPL-2.1-or-later, see `modules/COPYING`).
+- `modules/IntelMSR.bin` — PawnIO IntelMSR module (same provenance) for CPU voltage/energy telemetry and PL/turbo/OC mailbox access.
+
+## Notes
+
+- EC temperature/fan readings use the ITE EC register map verified on T1000; controls go through `CLEVO_GET` methods (`SystemControlFunction`, `SetKBLED`, `TalkECTime`, `PackageWriteEC`, etc.).
+- Battery charge thresholds are the same FlexiCharger values exposed in BIOS: `GetChargingStatus` packs status/start/stop; `TalkECTime` sub `0x06`/sub `0x05` writes them. Allowed legacy thresholds: starts 40/50/60/70/80/95%, stops 60/70/80/90/100%, start < stop.
+- CPU PL1/PL2 and turbo ratio limits are written directly to MSRs via PawnIO and are session-only (they reset on reboot/sleep). CPU voltage offset through MSR `0x150` requires BIOS CPU overclocking/OC mailbox to be unlocked; the app probes it at runtime and explains when the firmware ignores writes.
+- GPU clock offsets are applied through NVML and are not persisted across reboots; power-limit raising and clock locking are not supported by this laptop/driver.
+- GPU switch (MUX), memory XMP and battery charge control bits are unsupported by this firmware; the app reports them read-only rather than writing guessed values.
+- The machine has a single HM370 SMBus controller owned by the Synaptics touchpad driver, so I2C/SMBus topology is shown read-only.
+- Applied Clevo fan/power/keyboard settings are kept in `%LOCALAPPDATA%\ClevoPanel\state.txt`.

@@ -5,7 +5,10 @@
 //! path the original HotkeyService uses. Only fixed, validated requests are
 //! exposed: no arbitrary EC address or module can be selected over IPC.
 
-use crate::types::{EcFanMode, EcPowerMode, EcSnapshot, FanCurve, FanPoint, FanTable};
+use crate::types::{
+    BusDevice, DisplayDevice, EcFanMode, EcPowerMode, EcSnapshot, FanCurve, FanPoint, FanTable,
+    GpuDevice, HardwareInventory, MemoryModule,
+};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -13,7 +16,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::{w, BSTR, IUnknown, Interface, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HMODULE,
+    CloseHandle, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, HMODULE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -34,15 +37,18 @@ use windows::Win32::System::Registry::{
     RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Variant::{
-    VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VARENUM, VT_ARRAY, VT_DISPATCH, VT_UI1,
-    VT_UNKNOWN,
+    VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VARENUM, VT_ARRAY, VT_BOOL, VT_BSTR,
+    VT_DISPATCH, VT_I1, VT_I2, VT_I4, VT_I8, VT_TYPEMASK, VT_UI1, VT_UI2, VT_UI4, VT_UI8,
+    VT_UNKNOWN, VT_VARIANT,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
     PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
 };
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetSystemTimes, ReleaseMutex, WaitForSingleObject,
+};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_GENERIC_FLAG_TYPE,
 };
@@ -335,29 +341,6 @@ impl Ec {
         Err(())
     }
 
-    fn read_ascii(&self, start: u8, len: u8) -> Option<String> {
-        for _ in 0..4 {
-            let mut out = String::new();
-            let mut ok = true;
-            for addr in start..start.saturating_add(len) {
-                match self.read_byte(addr) {
-                    Ok(0) => break,
-                    Ok(b) if (0x20..=0x7E).contains(&b) => out.push(b as char),
-                    _ => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok {
-                let trimmed = out.trim().to_string();
-                if !trimmed.is_empty() {
-                    return Some(trimmed);
-                }
-            }
-        }
-        None
-    }
 }
 
 const KB_KEY: &str = "Software\\ControlCenter2.0\\LED";
@@ -507,15 +490,225 @@ fn parse_fan_table(pkg: &[u8]) -> Option<FanTable> {
     })
 }
 
+fn variant_to_i32(value: &VARIANT) -> Option<i32> {
+    unsafe {
+        let vt = value.vt();
+        if vt == VT_UI1 {
+            return Some(value.Anonymous.Anonymous.Anonymous.bVal as i32);
+        }
+        if vt == VT_I1 {
+            return Some(value.Anonymous.Anonymous.Anonymous.cVal as i32);
+        }
+        if vt == VT_UI2 {
+            return Some(value.Anonymous.Anonymous.Anonymous.uiVal as i32);
+        }
+        if vt == VT_I2 {
+            return Some(value.Anonymous.Anonymous.Anonymous.iVal as i32);
+        }
+        if vt == VT_UI4 {
+            return i32::try_from(value.Anonymous.Anonymous.Anonymous.ulVal).ok();
+        }
+        if vt == VT_I4 {
+            return Some(value.Anonymous.Anonymous.Anonymous.lVal);
+        }
+        if vt == VT_UI8 {
+            return i32::try_from(value.Anonymous.Anonymous.Anonymous.ullVal).ok();
+        }
+        if vt == VT_I8 {
+            return i32::try_from(value.Anonymous.Anonymous.Anonymous.llVal).ok();
+        }
+        if vt == VT_BOOL {
+            return Some((value.Anonymous.Anonymous.Anonymous.boolVal.0 != 0) as i32);
+        }
+        if vt == VT_BSTR {
+            let text = BSTR::try_from(value).ok()?;
+            return text.display().to_string().trim().parse::<i32>().ok();
+        }
+        i32::try_from(value).ok()
+    }
+}
+
 fn variant_to_u32(value: &VARIANT) -> Option<u32> {
-    i32::try_from(value)
-        .map(|v| v as u32)
-        .ok()
-        .or_else(|| u32::try_from(value).ok())
-        .or_else(|| i16::try_from(value).map(|v| v as u32).ok())
-        .or_else(|| u16::try_from(value).map(|v| v as u32).ok())
-        .or_else(|| i64::try_from(value).map(|v| v as u32).ok())
-        .or_else(|| u64::try_from(value).map(|v| v as u32).ok())
+    unsafe {
+        let vt = value.vt();
+        if vt == VT_UI1 {
+            return Some(value.Anonymous.Anonymous.Anonymous.bVal as u32);
+        }
+        if vt == VT_I1 {
+            return Some(value.Anonymous.Anonymous.Anonymous.cVal as i32 as u32);
+        }
+        if vt == VT_UI2 {
+            return Some(value.Anonymous.Anonymous.Anonymous.uiVal as u32);
+        }
+        if vt == VT_I2 {
+            return Some(value.Anonymous.Anonymous.Anonymous.iVal as i32 as u32);
+        }
+        if vt == VT_UI4 {
+            return Some(value.Anonymous.Anonymous.Anonymous.ulVal);
+        }
+        if vt == VT_I4 {
+            return Some(value.Anonymous.Anonymous.Anonymous.lVal as u32);
+        }
+        if vt == VT_UI8 {
+            return u32::try_from(value.Anonymous.Anonymous.Anonymous.ullVal).ok();
+        }
+        if vt == VT_I8 {
+            return Some(value.Anonymous.Anonymous.Anonymous.llVal as u32);
+        }
+        if vt == VT_BOOL {
+            return Some((value.Anonymous.Anonymous.Anonymous.boolVal.0 != 0) as u32);
+        }
+        if vt == VT_BSTR {
+            let text = BSTR::try_from(value).ok()?;
+            let owned = text.display().to_string();
+            let s = owned.trim();
+            return s
+                .parse::<u32>()
+                .ok()
+                .or_else(|| s.parse::<u64>().ok().and_then(|v| u32::try_from(v).ok()))
+                .or_else(|| s.parse::<i64>().ok().map(|v| v as u32));
+        }
+        variant_to_i32(value)
+            .map(|v| v as u32)
+            .or_else(|| u32::try_from(value).ok())
+            .or_else(|| u16::try_from(value).map(|v| v as u32).ok())
+            .or_else(|| u64::try_from(value).map(|v| v as u32).ok())
+    }
+}
+
+fn variant_to_u64(value: &VARIANT) -> Option<u64> {
+    unsafe {
+        let vt = value.vt();
+        if vt == VT_UI1 {
+            return Some(value.Anonymous.Anonymous.Anonymous.bVal as u64);
+        }
+        if vt == VT_I1 {
+            return Some(value.Anonymous.Anonymous.Anonymous.cVal as i64 as u64);
+        }
+        if vt == VT_UI2 {
+            return Some(value.Anonymous.Anonymous.Anonymous.uiVal as u64);
+        }
+        if vt == VT_I2 {
+            return Some(value.Anonymous.Anonymous.Anonymous.iVal as i64 as u64);
+        }
+        if vt == VT_UI4 {
+            return Some(value.Anonymous.Anonymous.Anonymous.ulVal as u64);
+        }
+        if vt == VT_I4 {
+            return Some(value.Anonymous.Anonymous.Anonymous.lVal as i64 as u64);
+        }
+        if vt == VT_UI8 {
+            return Some(value.Anonymous.Anonymous.Anonymous.ullVal);
+        }
+        if vt == VT_I8 {
+            return Some(value.Anonymous.Anonymous.Anonymous.llVal as u64);
+        }
+        if vt == VT_BOOL {
+            return Some((value.Anonymous.Anonymous.Anonymous.boolVal.0 != 0) as u64);
+        }
+        if vt == VT_BSTR {
+            let text = BSTR::try_from(value).ok()?;
+            let owned = text.display().to_string();
+            let s = owned.trim();
+            return s
+                .parse::<u64>()
+                .ok()
+                .or_else(|| s.parse::<i64>().ok().map(|v| v as u64));
+        }
+        u64::try_from(value).ok()
+    }
+}
+
+fn variant_to_string(value: &VARIANT) -> Option<String> {
+    if value.vt() == VT_BSTR {
+        BSTR::try_from(value)
+            .ok()
+            .map(|text| text.display().to_string())
+    } else {
+        None
+    }
+}
+
+fn variant_to_text(value: &VARIANT) -> Option<String> {
+    unsafe {
+        let vt = value.vt();
+        if vt == VT_BSTR {
+            return BSTR::try_from(value)
+                .ok()
+                .map(|text| text.display().to_string());
+        }
+        if vt == VT_UI2 {
+            let code = value.Anonymous.Anonymous.Anonymous.uiVal;
+            return char::from_u32(code as u32)
+                .filter(|&c| c != '\0')
+                .map(|c| c.to_string());
+        }
+        if (vt & VT_ARRAY).0 == 0 {
+            return None;
+        }
+        let elem_vt = vt & VT_TYPEMASK;
+        let psa = value.Anonymous.Anonymous.Anonymous.parray;
+        if psa.is_null() {
+            return None;
+        }
+        let lower = SafeArrayGetLBound(psa, 1).ok()?;
+        let upper = SafeArrayGetUBound(psa, 1).ok()?;
+        if upper < lower {
+            return Some(String::new());
+        }
+        let len = (upper - lower + 1) as usize;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        if SafeArrayAccessData(psa, &mut ptr).is_err() {
+            return None;
+        }
+        let mut out = String::new();
+        if elem_vt == VT_UI2 {
+            let items = std::slice::from_raw_parts(ptr.cast::<u16>(), len);
+            for &code in items {
+                if code != 0 {
+                    if let Some(ch) = char::from_u32(code as u32) {
+                        out.push(ch);
+                    }
+                }
+            }
+        } else if elem_vt == VT_UI1 {
+            let items = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
+            for &byte in items {
+                if byte != 0 {
+                    out.push(byte as char);
+                }
+            }
+        } else if elem_vt == VT_BSTR {
+            let items = std::slice::from_raw_parts(ptr.cast::<BSTR>(), len);
+            for item in items {
+                out.push_str(&item.display().to_string());
+            }
+        } else if elem_vt == VT_VARIANT {
+            let items = std::slice::from_raw_parts(ptr.cast::<VARIANT>(), len);
+            for item in items {
+                let ivt = item.vt();
+                if ivt == VT_UI2 {
+                    let code = item.Anonymous.Anonymous.Anonymous.uiVal;
+                    if code != 0 {
+                        if let Some(ch) = char::from_u32(code as u32) {
+                            out.push(ch);
+                        }
+                    }
+                } else if ivt == VT_BSTR {
+                    if let Ok(text) = BSTR::try_from(item) {
+                        out.push_str(&text.display().to_string());
+                    }
+                } else if ivt == VT_UI1 {
+                    let byte = item.Anonymous.Anonymous.Anonymous.bVal;
+                    if byte != 0 {
+                        out.push(byte as char);
+                    }
+                }
+            }
+        }
+        let _ = SafeArrayUnaccessData(psa);
+        Some(out.trim_matches('\0').to_string())
+    }
 }
 
 fn variant_to_wbem_object(value: &VARIANT) -> Result<IWbemClassObject, ()> {
@@ -533,78 +726,328 @@ fn variant_to_wbem_object(value: &VARIANT) -> Result<IWbemClassObject, ()> {
     }
 }
 
-fn wbem_u32(obj: &IWbemClassObject, name: &str) -> Option<u32> {
+fn wmi_prop(obj: &IWbemClassObject, name: &str) -> Option<VARIANT> {
     unsafe {
         let mut value = VARIANT::default();
         obj.Get(&BSTR::from(name), 0, &mut value, None, None).ok()?;
-        variant_to_u32(&value)
+        Some(value)
     }
+}
+
+fn wmi_u32(obj: &IWbemClassObject, name: &str) -> Option<u32> {
+    let value = wmi_prop(obj, name)?;
+    variant_to_u32(&value)
+}
+
+fn wmi_u64(obj: &IWbemClassObject, name: &str) -> Option<u64> {
+    let value = wmi_prop(obj, name)?;
+    variant_to_u64(&value)
+}
+
+fn wmi_string(obj: &IWbemClassObject, name: &str) -> Option<String> {
+    let value = wmi_prop(obj, name)?;
+    variant_to_string(&value)
+}
+
+fn wmi_text(obj: &IWbemClassObject, name: &str) -> Option<String> {
+    let value = wmi_prop(obj, name)?;
+    variant_to_text(&value)
+}
+
+fn wbem_u32(obj: &IWbemClassObject, name: &str) -> Option<u32> {
+    wmi_u32(obj, name)
+}
+
+fn connect_wmi(namespace: &str) -> Result<IWbemServices, ()> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = CoInitializeSecurity(
+            None,
+            -1,
+            None,
+            None,
+            RPC_C_AUTHN_LEVEL_DEFAULT,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+            None,
+        );
+        let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+            .map_err(|_| ())?;
+        let services = locator
+            .ConnectServer(
+                &BSTR::from(namespace),
+                &BSTR::from(""),
+                &BSTR::from(""),
+                &BSTR::from(""),
+                0,
+                &BSTR::from(""),
+                None,
+            )
+            .map_err(|_| ())?;
+        let _ = CoSetProxyBlanket(
+            &services,
+            10,
+            0,
+            PCWSTR::null(),
+            RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+        );
+        Ok(services)
+    }
+}
+
+fn enumerate_wmi(services: &IWbemServices, query: &str) -> Result<Vec<IWbemClassObject>, ()> {
+    unsafe {
+        let language = BSTR::from("WQL");
+        let text = BSTR::from(query);
+        let enumerator = services
+            .ExecQuery(&language, &text, WBEM_GENERIC_FLAG_TYPE(0), None)
+            .map_err(|_| ())?;
+        let mut result = Vec::new();
+        loop {
+            let mut objects: [Option<IWbemClassObject>; 1] = [None];
+            let mut returned = 0u32;
+            let _ = enumerator.Next(5000, &mut objects, &mut returned);
+            if returned == 0 {
+                break;
+            }
+            match objects[0].take() {
+                Some(object) => result.push(object),
+                None => break,
+            }
+        }
+        Ok(result)
+    }
+}
+
+static INVENTORY: OnceLock<HardwareInventory> = OnceLock::new();
+static CPU_TIMES: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+fn cached_inventory() -> HardwareInventory {
+    INVENTORY.get_or_init(collect_inventory).clone()
+}
+
+fn collect_inventory() -> HardwareInventory {
+    let mut inv = HardwareInventory::default();
+    let cim = connect_wmi("ROOT\\CIMV2").ok();
+    let wmi_ns = connect_wmi("ROOT\\WMI").ok();
+    let mut display_mode: Option<(u32, u32, u32)> = None;
+
+    if let Some(services) = &cim {
+        if let Ok(rows) = enumerate_wmi(
+            services,
+            "SELECT Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed FROM Win32_Processor",
+        ) {
+            if let Some(row) = rows.first() {
+                inv.cpu_name = wmi_string(row, "Name")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                inv.cpu_cores = wmi_u32(row, "NumberOfCores").unwrap_or(0);
+                inv.cpu_threads = wmi_u32(row, "NumberOfLogicalProcessors").unwrap_or(0);
+                inv.cpu_max_mhz = wmi_u32(row, "MaxClockSpeed").unwrap_or(0);
+            }
+        }
+        if let Ok(rows) = enumerate_wmi(
+            services,
+            "SELECT Name, DriverVersion, CurrentHorizontalResolution, CurrentVerticalResolution, CurrentRefreshRate FROM Win32_VideoController",
+        ) {
+            for row in &rows {
+                let name = wmi_string(row, "Name")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let driver_version = wmi_string(row, "DriverVersion")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let width = wmi_u32(row, "CurrentHorizontalResolution").unwrap_or(0);
+                let height = wmi_u32(row, "CurrentVerticalResolution").unwrap_or(0);
+                let refresh = wmi_u32(row, "CurrentRefreshRate").unwrap_or(0);
+                if display_mode.is_none() && width > 0 && height > 0 {
+                    display_mode = Some((width, height, refresh));
+                }
+                inv.gpus.push(GpuDevice {
+                    name,
+                    driver_version,
+                });
+            }
+        }
+        if let Ok(rows) = enumerate_wmi(
+            services,
+            "SELECT DeviceLocator, Manufacturer, PartNumber, Capacity, Speed, ConfiguredClockSpeed FROM Win32_PhysicalMemory",
+        ) {
+            for row in &rows {
+                let capacity_bytes = wmi_u64(row, "Capacity").unwrap_or(0);
+                inv.memory.push(MemoryModule {
+                    locator: wmi_string(row, "DeviceLocator")
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default(),
+                    manufacturer: wmi_string(row, "Manufacturer")
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default(),
+                    part_number: wmi_string(row, "PartNumber")
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default(),
+                    capacity_gb: (capacity_bytes / 1_073_741_824).min(u32::MAX as u64) as u32,
+                    speed_mts: wmi_u32(row, "Speed").unwrap_or(0),
+                    configured_mts: wmi_u32(row, "ConfiguredClockSpeed").unwrap_or(0),
+                });
+            }
+        }
+        if let Ok(rows) = enumerate_wmi(
+            services,
+            "SELECT Manufacturer, Product FROM Win32_BaseBoard",
+        ) {
+            if let Some(row) = rows.first() {
+                inv.board_manufacturer = wmi_string(row, "Manufacturer")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                inv.board_product = wmi_string(row, "Product")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+            }
+        }
+        if let Ok(rows) = enumerate_wmi(services, "SELECT SMBIOSBIOSVersion FROM Win32_BIOS") {
+            if let Some(row) = rows.first() {
+                inv.bios_version = wmi_string(row, "SMBIOSBIOSVersion")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+            }
+        }
+        for pattern in ["%VEN_8086&DEV_A323%", "%SYN1220%", "%PNP0C14%"] {
+            let query = format!(
+                "SELECT Name, PNPDeviceID, Service, Status FROM Win32_PnPEntity WHERE PNPDeviceID LIKE '{pattern}'"
+            );
+            if let Ok(rows) = enumerate_wmi(services, &query) {
+                for row in &rows {
+                    let device_id = wmi_string(row, "PNPDeviceID")
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default();
+                    if device_id.is_empty()
+                        || inv.smbus_devices.iter().any(|d| d.device_id == device_id)
+                    {
+                        continue;
+                    }
+                    inv.smbus_devices.push(BusDevice {
+                        name: wmi_string(row, "Name")
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default(),
+                        device_id,
+                        driver: wmi_string(row, "Service")
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default(),
+                        status: wmi_string(row, "Status")
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default(),
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(services) = &wmi_ns {
+        if let Ok(rows) = enumerate_wmi(
+            services,
+            "SELECT ManufacturerName, ProductCodeID, SerialNumberID, YearOfManufacture, WeekOfManufacture FROM WmiMonitorID",
+        ) {
+            let (width, height, refresh) = display_mode.unwrap_or((0, 0, 0));
+            for row in &rows {
+                let manufacturer = wmi_text(row, "ManufacturerName")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let product = wmi_text(row, "ProductCodeID")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let serial = wmi_text(row, "SerialNumberID")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let year = wmi_u32(row, "YearOfManufacture").filter(|&v| v != 0);
+                inv.displays.push(DisplayDevice {
+                    manufacturer,
+                    product,
+                    serial,
+                    year,
+                    width,
+                    height,
+                    refresh_hz: refresh,
+                });
+            }
+        }
+    }
+    inv
+}
+
+fn filetime_to_u64(value: FILETIME) -> u64 {
+    ((value.dwHighDateTime as u64) << 32) | value.dwLowDateTime as u64
+}
+
+fn cpu_utilization_pct() -> Option<u8> {
+    let mut idle = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe {
+        GetSystemTimes(
+            Some(&mut idle as *mut FILETIME),
+            Some(&mut kernel as *mut FILETIME),
+            Some(&mut user as *mut FILETIME),
+        )
+    }
+    .ok()?;
+    let idle = filetime_to_u64(idle);
+    let total = filetime_to_u64(kernel).wrapping_add(filetime_to_u64(user));
+    let mut guard = CPU_TIMES.lock().ok()?;
+    let pct = (*guard).and_then(|(prev_idle, prev_total)| {
+        let total_delta = total.saturating_sub(prev_total);
+        let idle_delta = idle.saturating_sub(prev_idle);
+        if total_delta == 0 {
+            None
+        } else {
+            let busy = total_delta.saturating_sub(idle_delta);
+            Some((busy.saturating_mul(100) / total_delta).min(100) as u8)
+        }
+    });
+    *guard = Some((idle, total));
+    pct
 }
 
 struct Wmi {
     services: IWbemServices,
-    class: IWbemClassObject,
+    class: Option<IWbemClassObject>,
 }
 
 impl Wmi {
     fn open() -> Result<Self, ()> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let _ = CoInitializeSecurity(
-                None,
-                -1,
-                None,
-                None,
-                RPC_C_AUTHN_LEVEL_DEFAULT,
-                RPC_C_IMP_LEVEL_IMPERSONATE,
-                None,
-                EOAC_NONE,
-                None,
-            );
-            let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
-                .map_err(|_| ())?;
-            let services = locator
-                .ConnectServer(
-                    &BSTR::from("ROOT\\WMI"),
-                    &BSTR::from(""),
-                    &BSTR::from(""),
-                    &BSTR::from(""),
-                    0,
-                    &BSTR::from(""),
-                    None,
-                )
-                .map_err(|_| ())?;
-            let _ = CoSetProxyBlanket(
-                &services,
-                10,
-                0,
-                PCWSTR::null(),
-                RPC_C_AUTHN_LEVEL_CALL,
-                RPC_C_IMP_LEVEL_IMPERSONATE,
-                None,
-                EOAC_NONE,
-            );
+        let services = connect_wmi("ROOT\\WMI")?;
+        let class = unsafe {
             let mut class: Option<IWbemClassObject> = None;
-            services
-                .GetObject(
-                    &BSTR::from("CLEVO_GET"),
-                    WBEM_GENERIC_FLAG_TYPE(0),
-                    None,
-                    Some(&mut class),
-                    None,
-                )
-                .map_err(|_| ())?;
-            let class = class.ok_or(())?;
-            Ok(Self { services, class })
-        }
+            let _ = services.GetObject(
+                &BSTR::from("CLEVO_GET"),
+                WBEM_GENERIC_FLAG_TYPE(0),
+                None,
+                Some(&mut class),
+                None,
+            );
+            class
+        };
+        Ok(Self { services, class })
+    }
+
+    fn query(&self, query: &str) -> Result<Vec<IWbemClassObject>, ()> {
+        enumerate_wmi(&self.services, query)
+    }
+
+    fn query_first(&self, query: &str) -> Option<IWbemClassObject> {
+        self.query(query).ok()?.into_iter().next()
     }
 
     fn invoke(&self, method: &str, data: Option<u32>, out_prop: &str) -> Result<Option<u32>, ()> {
         unsafe {
+            let class = self.class.as_ref().ok_or(())?;
             let name = BSTR::from(method);
             let mut in_sig: Option<IWbemClassObject> = None;
             let mut out_sig: Option<IWbemClassObject> = None;
-            self.class
+            class
                 .GetMethod(&name, 0, &mut in_sig, &mut out_sig)
                 .map_err(|_| ())?;
             let in_params = match in_sig {
@@ -684,10 +1127,11 @@ impl Wmi {
         out_prop: &str,
     ) -> Result<Option<u32>, ()> {
         unsafe {
+            let class = self.class.as_ref().ok_or(())?;
             let name = BSTR::from(method);
             let mut in_sig: Option<IWbemClassObject> = None;
             let mut out_sig: Option<IWbemClassObject> = None;
-            self.class
+            class
                 .GetMethod(&name, 0, &mut in_sig, &mut out_sig)
                 .map_err(|_| ())?;
             let sig = in_sig.ok_or(())?;
@@ -729,9 +1173,10 @@ impl Wmi {
 
     fn package_read(&self) -> Result<Vec<u8>, ()> {
         unsafe {
+            let class = self.class.as_ref().ok_or(())?;
             let mut in_sig: Option<IWbemClassObject> = None;
             let mut out_sig: Option<IWbemClassObject> = None;
-            self.class
+            class
                 .GetMethod(&BSTR::from("PackageReadEC"), 0, &mut in_sig, &mut out_sig)
                 .map_err(|_| ())?;
             let in_params = match in_sig {
@@ -779,31 +1224,13 @@ impl Wmi {
             .map(|_| ())
     }
 
-    fn query_first(&self, query: &str) -> Option<IWbemClassObject> {
-        unsafe {
-            let language = BSTR::from("WQL");
-            let text = BSTR::from(query);
-            let enumerator = self
-                .services
-                .ExecQuery(&language, &text, WBEM_GENERIC_FLAG_TYPE(0), None)
-                .ok()?;
-            let mut objects: [Option<IWbemClassObject>; 1] = [None];
-            let mut returned = 0u32;
-            let _ = enumerator.Next(5000, &mut objects, &mut returned);
-            if returned == 0 {
-                None
-            } else {
-                objects[0].take()
-            }
-        }
-    }
-
     fn monitor_brightness(&self) -> Option<u8> {
         let instance = self.query_first("SELECT CurrentBrightness FROM WmiMonitorBrightness")?;
         wbem_u32(&instance, "CurrentBrightness").map(|v| v.min(100) as u8)
     }
 
     fn set_monitor_brightness(&self, level: u8) -> Result<(), ()> {
+        let level = level.min(100);
         unsafe {
             let instance =
                 self.query_first("SELECT * FROM WmiMonitorBrightnessMethods").ok_or(())?;
@@ -811,7 +1238,13 @@ impl Wmi {
             instance
                 .Get(&BSTR::from("__PATH"), 0, &mut path_var, None, None)
                 .map_err(|_| ())?;
+            if path_var.vt() != VT_BSTR {
+                return Err(());
+            }
             let path = BSTR::try_from(&path_var).map_err(|_| ())?;
+            if path.is_empty() {
+                return Err(());
+            }
             let mut class: Option<IWbemClassObject> = None;
             self.services
                 .GetObject(
@@ -1111,33 +1544,100 @@ fn gpu_status() -> (Option<u32>, Option<u32>, Option<u32>, Option<f32>, Option<u
     }
 }
 
+struct EcCache<'a> {
+    ec: &'a Ec,
+    values: Vec<(u8, Option<u8>)>,
+}
+
+impl<'a> EcCache<'a> {
+    fn new(ec: &'a Ec) -> Self {
+        Self {
+            ec,
+            values: Vec::new(),
+        }
+    }
+
+    fn read(&mut self, addr: u8) -> Result<u8, ()> {
+        if let Some(&(_, value)) = self.values.iter().find(|&&(a, _)| a == addr) {
+            return value.ok_or(());
+        }
+        match self.ec.read_byte(addr) {
+            Ok(value) => {
+                self.values.push((addr, Some(value)));
+                Ok(value)
+            }
+            Err(()) => {
+                self.values.push((addr, None));
+                Err(())
+            }
+        }
+    }
+
+    fn read_ascii(&mut self, start: u8, len: u8) -> Option<String> {
+        let mut out = String::new();
+        let mut ok = true;
+        for addr in start..start.saturating_add(len) {
+            match self.read(addr) {
+                Ok(0) => break,
+                Ok(b) if (0x20..=0x7E).contains(&b) => out.push(b as char),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            return None;
+        }
+        let trimmed = out.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    fn read_known(&mut self) -> Vec<(u8, u8)> {
+        let mut addrs: Vec<u8> = vec![0x07, 0x32, 0x33, 0x38];
+        addrs.extend(0x52u8..=0x59);
+        addrs.extend(0x5Eu8..=0x65);
+        addrs.extend([0xCE, 0xCF, 0xD0, 0xD1, 0xD2, 0xD3, 0xE0, 0xE1, 0xFC]);
+        for addr in addrs {
+            let _ = self.read(addr);
+        }
+        let mut regs: Vec<(u8, u8)> = self
+            .values
+            .iter()
+            .filter_map(|&(addr, value)| value.map(|v| (addr, v)))
+            .collect();
+        regs.sort_by_key(|&(addr, _)| addr);
+        regs.dedup_by_key(|&mut (addr, _)| addr);
+        regs
+    }
+}
+
 fn read_ec_snapshot(ec: &Ec) -> Result<EcSnapshot, ()> {
-    let cpu_temp = ec.read_byte(0x07).ok();
-    let secondary_temp = ec.read_byte(0xFC).ok();
-    let cpu_duty_raw = ec.read_byte(0xCE).ok();
-    let gpu_duty_raw = ec.read_byte(0xCF).ok();
-    let cpu_tach = match (ec.read_byte(0xD0), ec.read_byte(0xD1)) {
+    let mut cache = EcCache::new(ec);
+    let cpu_temp = cache.read(0x07).ok();
+    let secondary_temp = cache.read(0xFC).ok();
+    let cpu_duty_raw = cache.read(0xCE).ok();
+    let gpu_duty_raw = cache.read(0xCF).ok();
+    let cpu_tach = match (cache.read(0xD0), cache.read(0xD1)) {
         (Ok(hi), Ok(lo)) => Some(u16::from_be_bytes([hi, lo])),
         _ => None,
     };
-    let gpu_tach = match (ec.read_byte(0xD2), ec.read_byte(0xD3)) {
+    let gpu_tach = match (cache.read(0xD2), cache.read(0xD3)) {
         (Ok(hi), Ok(lo)) => Some(u16::from_be_bytes([hi, lo])),
         _ => None,
     };
-    let fan_mode_byte = ec.read_byte(0xE0).ok();
-    let battery_percent = ec
-        .read_byte(0x38)
-        .ok()
-        .filter(|&p| p <= 100);
-    let battery_voltage_mv = match (ec.read_byte(0x32), ec.read_byte(0x33)) {
+    let fan_mode_byte = cache.read(0xE0).ok();
+    let battery_percent = cache.read(0x38).ok().filter(|&p| p <= 100);
+    let battery_voltage_mv = match (cache.read(0x32), cache.read(0x33)) {
         (Ok(lo), Ok(hi)) => {
             let mv = u16::from_le_bytes([lo, hi]);
             (5_000..=25_000).contains(&mv).then_some(mv)
         }
         _ => None,
     };
-    let battery_model = ec.read_ascii(0x52, 8);
-    let battery_chemistry = ec.read_ascii(0x5E, 8);
+    let battery_model = cache.read_ascii(0x52, 8);
+    let battery_chemistry = cache.read_ascii(0x5E, 8);
+    let ec_registers = cache.read_known();
     let rpm = |raw: u16| (raw > 0).then(|| (2_156_220u32 / raw as u32).min(20_000));
     let duty = |raw: Option<u8>| raw.map(|v| ((v as u32 * 100 + 127) / 255) as u8);
     Ok(EcSnapshot {
@@ -1159,9 +1659,22 @@ fn read_ec_snapshot(ec: &Ec) -> Result<EcSnapshot, ()> {
         battery_voltage_mv,
         ac_online: None,
         battery_charging: None,
+        battery_remaining_mwh: None,
+        battery_full_mwh: None,
+        battery_design_mwh: None,
+        battery_design_mah: None,
+        battery_cycle_count: None,
+        battery_charge_rate_mw: None,
+        battery_discharge_rate_mw: None,
+        charge_limit_enabled: None,
+        charge_limit_start: None,
+        charge_limit_stop: None,
         cpu_freq_mhz: None,
         cpu_power_w: None,
         cpu_voltage_v: None,
+        cpu_util_pct: None,
+        mem_total_mb: None,
+        mem_used_pct: None,
         gpu_temp_c: None,
         gpu_freq_mhz: None,
         gpu_mem_freq_mhz: None,
@@ -1181,6 +1694,8 @@ fn read_ec_snapshot(ec: &Ec) -> Result<EcSnapshot, ()> {
         kb_mid: None,
         kb_right: None,
         kb_sleep_secs: None,
+        ec_registers,
+        inventory: HardwareInventory::default(),
     })
 }
 
@@ -1208,8 +1723,75 @@ pub fn snapshot() -> EcSnapshot {
     snapshot.left_win_disabled = reg_read_dword("Software\\ControlCenter2.0", "LeftWinKey")
         .map(|v| v != 0);
 
+    let wmi = Wmi::open().ok();
+    if let Some(wmi) = &wmi {
+        snapshot.brightness_pct = wmi.monitor_brightness();
+        if let Ok(rows) = wmi.query("SELECT FullChargedCapacity FROM BatteryFullChargedCapacity") {
+            if let Some(row) = rows.first() {
+                snapshot.battery_full_mwh = wmi_u32(row, "FullChargedCapacity");
+            }
+        }
+        if let Ok(rows) = wmi.query("SELECT CycleCount FROM BatteryCycleCount") {
+            if let Some(row) = rows.first() {
+                snapshot.battery_cycle_count = wmi_u32(row, "CycleCount");
+            }
+        }
+        let mut status_voltage_mv: Option<u32> = None;
+        if let Ok(rows) = wmi.query("SELECT * FROM BatteryStatus") {
+            if let Some(row) = rows.first() {
+                snapshot.battery_remaining_mwh = wmi_u32(row, "RemainingCapacity");
+                status_voltage_mv = wmi_u32(row, "Voltage").filter(|&v| v > 0);
+                if let Some(rate) = wmi_u32(row, "ChargeRate").filter(|&v| v > 0) {
+                    snapshot.battery_charge_rate_mw = Some(rate);
+                }
+                if let Some(rate) = wmi_u32(row, "DischargeRate").filter(|&v| v > 0) {
+                    snapshot.battery_discharge_rate_mw = Some(rate);
+                }
+            }
+        }
+        if let Ok(Some(mah)) = wmi.invoke("GetBatteryDesignCpacity", None, "Data") {
+            snapshot.battery_design_mah = Some(mah);
+            let voltage_mv = snapshot
+                .battery_voltage_mv
+                .map(|v| v as u32)
+                .or(status_voltage_mv);
+            if let Some(mv) = voltage_mv {
+                snapshot.battery_design_mwh = Some(mah.saturating_mul(mv) / 1000);
+            }
+        }
+        if let Ok(Some(raw)) = wmi.invoke("GetChargingStatus", None, "Data") {
+            if let Some((enabled, start, stop)) = decode_charge_status(raw) {
+                snapshot.charge_limit_enabled = Some(enabled);
+                snapshot.charge_limit_start = Some(start);
+                snapshot.charge_limit_stop = Some(stop);
+            }
+        }
+    }
+
+    if let Ok(services) = connect_wmi("ROOT\\CIMV2") {
+        if let Ok(rows) = enumerate_wmi(
+            &services,
+            "SELECT TotalVisibleMemorySize, FreePhysicalMemory FROM Win32_OperatingSystem",
+        ) {
+            if let Some(row) = rows.first() {
+                let total_kb = wmi_u64(row, "TotalVisibleMemorySize").unwrap_or(0);
+                let free_kb = wmi_u64(row, "FreePhysicalMemory").unwrap_or(0);
+                if total_kb > 0 {
+                    snapshot.mem_total_mb = Some(total_kb / 1024);
+                    let used_kb = total_kb.saturating_sub(free_kb);
+                    let pct = used_kb
+                        .saturating_mul(100)
+                        .saturating_add(total_kb / 2)
+                        / total_kb;
+                    snapshot.mem_used_pct = Some(pct.min(100) as u8);
+                }
+            }
+        }
+    }
+    snapshot.cpu_util_pct = cpu_utilization_pct();
+
     if snapshot.available {
-        if let Ok(wmi) = Wmi::open() {
+        if let Some(wmi) = &wmi {
             if let Ok(Some(v)) = wmi.invoke("GetTouchPadState", None, "Data") {
                 snapshot.touchpad_on = Some(v != 0);
             }
@@ -1233,7 +1815,6 @@ pub fn snapshot() -> EcSnapshot {
                     });
                 }
             }
-            snapshot.brightness_pct = wmi.monitor_brightness();
         }
         let last = last_applied();
         snapshot.power_mode = last.power_mode;
@@ -1254,7 +1835,76 @@ pub fn snapshot() -> EcSnapshot {
     snapshot.gpu_power_w = gpu_power_w;
     snapshot.gpu_util_pct = gpu_util_pct;
     snapshot.gpu_voltage_v = gpu_voltage_v;
+    snapshot.inventory = cached_inventory();
     snapshot
+}
+
+fn decode_charge_status(raw: u32) -> Option<(bool, u8, u8)> {
+    let enabled = raw & 1 != 0;
+    let start = ((raw >> 8) & 0xFF) as u8;
+    let stop = ((raw >> 16) & 0xFF) as u8;
+    (start > 0 && stop > 0 && start < stop).then_some((enabled, start, stop))
+}
+
+/// Configure Clevo FlexiCharger battery charge thresholds through CLEVO_GET.
+/// Writes thresholds (TalkECTime subcommand 0x06) followed by the enable
+/// status (subcommand 0x05, which triggers the EC save), then reads back.
+pub fn set_charge_limit(enabled: bool, start: u8, stop: u8) -> Result<(), String> {
+    if start == 0 || stop == 0 {
+        return Err("起充和停充阈值必须大于 0%".to_string());
+    }
+    if start > 100 || stop > 100 {
+        return Err("起充和停充阈值不能超过 100%".to_string());
+    }
+    if start >= stop {
+        return Err("起充阈值必须小于停充阈值".to_string());
+    }
+    let _guard = lock();
+    let wmi = Wmi::open()
+        .map_err(|_| "无法打开 WMI 控制接口（需要管理员权限与 CLEVO_GET）".to_string())?;
+
+    let threshold_data = (0x06u32 << 24) | (start as u32) | ((stop as u32) << 8);
+    let reply = wmi
+        .invoke("TalkECTime", Some(threshold_data), "Data1")
+        .map_err(|_| "写入充电阈值失败（TalkECTime）".to_string())?;
+    if reply != Some(118) {
+        return Err(format!(
+            "EC 拒绝写入充电阈值（返回 {}）",
+            reply
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "无响应".to_string())
+        ));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+
+    let status_data = (0x05u32 << 24) | (enabled as u32);
+    let reply = wmi
+        .invoke("TalkECTime", Some(status_data), "Data1")
+        .map_err(|_| "写入充电限制开关失败（TalkECTime）".to_string())?;
+    if reply != Some(118) {
+        return Err(format!(
+            "EC 拒绝写入充电限制开关（返回 {}）",
+            reply
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "无响应".to_string())
+        ));
+    }
+    std::thread::sleep(Duration::from_millis(250));
+
+    let raw = wmi
+        .invoke("GetChargingStatus", None, "Data")
+        .map_err(|_| "读取充电阈值回执失败".to_string())?
+        .ok_or_else(|| "EC 未返回充电状态".to_string())?;
+    let (actual_enabled, actual_start, actual_stop) = decode_charge_status(raw)
+        .ok_or_else(|| format!("EC 返回无效的充电状态（原始值 {raw}）"))?;
+    if actual_enabled != enabled || actual_start != start || actual_stop != stop {
+        return Err(format!(
+            "充电阈值校验失败：期望 {}起充 {start}% / 停充 {stop}%，实际 {}起充 {actual_start}% / 停充 {actual_stop}%",
+            if enabled { "已启用，" } else { "未限制，" },
+            if actual_enabled { "已启用，" } else { "未限制，" }
+        ));
+    }
+    Ok(())
 }
 
 pub fn set_power_mode(mode: EcPowerMode) -> Result<(), String> {
