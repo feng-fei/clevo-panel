@@ -2,6 +2,7 @@
 //! Clevo Control Center — standalone EC / fan / keyboard-backlight / display control panel.
 
 mod audio;
+mod bluetooth;
 mod ec;
 mod extra;
 mod hotkeys;
@@ -229,6 +230,7 @@ struct Shared {
     xtu: xtu::XtuInfo,
     audio: audio::AudioInfo,
     net: Vec<net::NetAdapter>,
+    bluetooth: Vec<bluetooth::BluetoothDevice>,
     sb: sbconnect::SbConnectInfo,
 }
 
@@ -339,11 +341,13 @@ impl App {
                 }
                 let audio_info = audio::probe();
                 let net_adapters = net::adapters();
+                let bluetooth_devices = bluetooth::devices();
                 let sb_info = sbconnect::probe();
                 {
                     let mut s = lock_shared(&worker_shared);
                     s.audio = audio_info;
                     s.net = net_adapters;
+                    s.bluetooth = bluetooth_devices;
                     s.sb = sb_info;
                 }
                 loop {
@@ -374,7 +378,9 @@ impl App {
                             );
                             let refresh_net = matches!(
                                 &command,
-                                Command::NetAdapterEnabled { .. } | Command::RefreshNet
+                                Command::NetAdapterEnabled { .. }
+                                    | Command::RefreshNet
+                                    | Command::SetBluetooth(_)
                             );
                             let refresh_sb = matches!(
                                 &command,
@@ -424,7 +430,7 @@ impl App {
                         None
                     };
                     let refreshed_net = if refresh_net {
-                        Some(net::adapters())
+                        Some((net::adapters(), bluetooth::devices()))
                     } else {
                         None
                     };
@@ -452,8 +458,9 @@ impl App {
                         if let Some(a) = refreshed_audio {
                             s.audio = a;
                         }
-                        if let Some(n) = refreshed_net {
+                        if let Some((n, bt)) = refreshed_net {
                             s.net = n;
+                            s.bluetooth = bt;
                         }
                         if let Some(sb) = refreshed_sb {
                             s.sb = sb;
@@ -4220,6 +4227,63 @@ impl App {
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new("关闭 WiFi 会断开无线网络，可在 2 秒后重新开启")
+                    .size(11.5)
+                    .color(MUTED),
+            );
+        });
+        ui.add_space(10.0);
+
+        card(ui, |ui| {
+            let cnt = format!("{} 个已配对设备", shared.bluetooth.len());
+            ui.horizontal(|ui| {
+                dot(ui, ACCENT, 8.0);
+                ui.label(
+                    egui::RichText::new("蓝牙设备管理")
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.label(egui::RichText::new(cnt.as_str()).size(11.0).color(MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("打开蓝牙设置").clicked() {
+                        let _ = bluetooth::open_settings();
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if shared.bluetooth.is_empty() {
+                ui.label(
+                    egui::RichText::new("未读取到已配对蓝牙设备（可能蓝牙已关闭或无配对记录）")
+                        .size(12.5)
+                        .color(MUTED),
+                );
+            }
+            for dev in &shared.bluetooth {
+                sub_card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        dot(ui, if dev.connected { GOOD } else { MUTED }, 8.0);
+                        ui.label(
+                            egui::RichText::new(clean_field(&dev.name))
+                                .size(13.5)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        pill(
+                            ui,
+                            if dev.connected { "已连接" } else { "已配对" },
+                            if dev.connected { GOOD } else { MUTED },
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(format!("地址 {}", dev.address))
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                });
+                ui.add_space(4.0);
+            }
+            ui.label(
+                egui::RichText::new("连接/断开/配对/移除此处设备请在 Windows 蓝牙设置中操作；上方无线电开关可快速开关蓝牙。")
                     .size(11.5)
                     .color(MUTED),
             );

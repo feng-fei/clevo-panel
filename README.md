@@ -24,7 +24,7 @@ Standalone Windows hardware control center for Clevo laptops (tested on Terrans 
 - **键盘背光** — three-zone RGB colors, lighting modes, five brightness levels and backlight sleep timeout.
 - **屏幕与外设** — display brightness (WMI), screen off, display resolution/refresh-rate mode switching, adaptive brightness and AC/DC brightness, WiFi/Bluetooth radio switches (Windows Radio API), touchpad/camera/left-Win switches and panel info.
 - **音频** — default playback device and active device list, volume 0–100%, mute toggle, and Sound Blaster Connect SBX master switch / profiles / launch.
-- **网络** — all wired/wireless adapters in one page: status, link speed, MAC, IPv4/IPv6, gateway, DNS, DHCP, traffic, Wi-Fi SSID/signal, WiFi/Bluetooth radio switches, adapter enable/disable, and shortcuts to Windows Wi-Fi/adapter/network settings.
+- **网络** — all wired/wireless adapters in one page: status, link speed, MAC, IPv4/IPv6, gateway, DNS, DHCP, traffic, Wi-Fi SSID/signal, WiFi/Bluetooth radio switches, Bluetooth paired-device list (connected/paired), adapter enable/disable, and shortcuts to Windows Wi-Fi/adapter/network/Bluetooth settings.
 - **硬件与 I2C** — CPU/board/BIOS/GPU/RAM module inventory, display identification, SMBus/I2C controller and touchpad topology, Clevo firmware capability (read-only), EC register table and fan curve table.
 - **诊断** — EC/PawnIO/WMI status, CPU/GPU tuning status, radio/display status, persistence location and copyable diagnostic report.
 
