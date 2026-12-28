@@ -1,9 +1,14 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Clevo Control Center — standalone EC / fan / keyboard-backlight / display control panel.
 
+mod audio;
 mod ec;
 mod extra;
+mod net;
 mod overclock;
+mod sbconnect;
 mod sysctl;
+mod tray;
 mod types;
 mod xtu;
 
@@ -128,6 +133,13 @@ enum Command {
     CpuVoltageReset,
     CpuTurboRatios { ratios: [u8; 6] },
     CpuTurboRatiosReset,
+    AudioVolume(u8),
+    AudioMute(bool),
+    NetAdapterEnabled { name: String, enabled: bool },
+    RefreshNet,
+    SbSetEnabled(bool),
+    SbSetProfile(String),
+    SbLaunch,
 }
 
 impl Command {
@@ -176,6 +188,15 @@ impl Command {
             Self::CpuVoltageReset => xtu::reset_voltage_offset(),
             Self::CpuTurboRatios { ratios } => xtu::set_turbo_ratios(&ratios),
             Self::CpuTurboRatiosReset => xtu::reset_turbo_ratios(),
+            Self::AudioVolume(pct) => audio::set_volume(pct),
+            Self::AudioMute(on) => audio::set_muted(on),
+            Self::NetAdapterEnabled { name, enabled } => {
+                net::set_adapter_enabled(&name, enabled)
+            }
+            Self::RefreshNet => Ok(()),
+            Self::SbSetEnabled(on) => sbconnect::set_enabled(on),
+            Self::SbSetProfile(profile) => sbconnect::set_profile(&profile),
+            Self::SbLaunch => sbconnect::launch_app(),
         }
     }
 }
@@ -197,6 +218,9 @@ struct Shared {
     adaptive_brightness: Option<bool>,
     brightness_ac_dc: Option<(u8, u8)>,
     xtu: xtu::XtuInfo,
+    audio: audio::AudioInfo,
+    net: Vec<net::NetAdapter>,
+    sb: sbconnect::SbConnectInfo,
 }
 
 fn lock_shared(m: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
@@ -233,6 +257,8 @@ struct App {
     fan_offset: f32,
     brightness: f32,
     brightness_dirty: bool,
+    audio_volume: f32,
+    audio_dirty: bool,
     gpu_core: f32,
     gpu_mem: f32,
     gpu_dirty: bool,
@@ -264,6 +290,7 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_theme(&cc.egui_ctx);
         ec::restore_last();
+        tray::start();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (tx, rx) = mpsc::channel::<Command>();
         let worker_shared = shared.clone();
@@ -300,29 +327,67 @@ impl App {
                     s.adaptive_brightness = adaptive_brightness;
                     s.brightness_ac_dc = brightness_ac_dc;
                 }
+                let audio_info = audio::probe();
+                let net_adapters = net::adapters();
+                let sb_info = sbconnect::probe();
+                {
+                    let mut s = lock_shared(&worker_shared);
+                    s.audio = audio_info;
+                    s.net = net_adapters;
+                    s.sb = sb_info;
+                }
                 loop {
-                    let (applied, ran_command, refresh_sysctl) =
-                        match rx.recv_timeout(Duration::from_secs(2)) {
-                            Ok(command) => {
-                                {
-                                    let mut s = lock_shared(&worker_shared);
-                                    s.pending = true;
-                                    s.message = None;
-                                }
-                                let refresh_sysctl = matches!(
-                                    &command,
-                                    Command::SetWifi(_)
-                                        | Command::SetBluetooth(_)
-                                        | Command::AdaptiveBrightness(_)
-                                        | Command::BrightnessAcDc { .. }
-                                );
-                                let result = command.apply();
-                                std::thread::sleep(Duration::from_millis(180));
-                                (Some(result), true, refresh_sysctl)
+                    let (
+                        applied,
+                        ran_command,
+                        refresh_sysctl,
+                        refresh_audio,
+                        refresh_net,
+                        refresh_sb,
+                    ) = match rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(command) => {
+                            {
+                                let mut s = lock_shared(&worker_shared);
+                                s.pending = true;
+                                s.message = None;
                             }
-                            Err(RecvTimeoutError::Timeout) => (None, false, false),
-                            Err(RecvTimeoutError::Disconnected) => break,
-                        };
+                            let refresh_sysctl = matches!(
+                                &command,
+                                Command::SetWifi(_)
+                                    | Command::SetBluetooth(_)
+                                    | Command::AdaptiveBrightness(_)
+                                    | Command::BrightnessAcDc { .. }
+                            );
+                            let refresh_audio = matches!(
+                                &command,
+                                Command::AudioVolume(_) | Command::AudioMute(_)
+                            );
+                            let refresh_net = matches!(
+                                &command,
+                                Command::NetAdapterEnabled { .. } | Command::RefreshNet
+                            );
+                            let refresh_sb = matches!(
+                                &command,
+                                Command::SbSetEnabled(_)
+                                    | Command::SbSetProfile(_)
+                                    | Command::SbLaunch
+                            );
+                            let result = command.apply();
+                            std::thread::sleep(Duration::from_millis(180));
+                            (
+                                Some(result),
+                                true,
+                                refresh_sysctl,
+                                refresh_audio,
+                                refresh_net,
+                                refresh_sb,
+                            )
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            (None, false, false, false, false, false)
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    };
                     let snapshot = ec::snapshot();
                     let gpu_offsets = overclock::get_gpu_clock_offsets();
                     let refreshed = if ran_command {
@@ -343,6 +408,21 @@ impl App {
                     } else {
                         None
                     };
+                    let refreshed_audio = if refresh_audio {
+                        Some(audio::probe())
+                    } else {
+                        None
+                    };
+                    let refreshed_net = if refresh_net {
+                        Some(net::adapters())
+                    } else {
+                        None
+                    };
+                    let refreshed_sb = if refresh_sb {
+                        Some(sbconnect::probe())
+                    } else {
+                        None
+                    };
                     let xtu_info = xtu::refresh();
                     {
                         let mut s = lock_shared(&worker_shared);
@@ -358,6 +438,15 @@ impl App {
                             s.radios = radios;
                             s.adaptive_brightness = adaptive;
                             s.brightness_ac_dc = acdc;
+                        }
+                        if let Some(a) = refreshed_audio {
+                            s.audio = a;
+                        }
+                        if let Some(n) = refreshed_net {
+                            s.net = n;
+                        }
+                        if let Some(sb) = refreshed_sb {
+                            s.sb = sb;
                         }
                         if let Some(result) = applied {
                             s.pending = false;
@@ -379,6 +468,8 @@ impl App {
             fan_offset: 0.0,
             brightness: 0.0,
             brightness_dirty: false,
+            audio_volume: 0.0,
+            audio_dirty: false,
             gpu_core: 0.0,
             gpu_mem: 0.0,
             gpu_dirty: false,
@@ -513,6 +604,31 @@ fn opt_map(v: Option<&'static str>) -> String {
     match v {
         Some(t) => t.to_string(),
         None => "—".to_string(),
+    }
+}
+
+fn fmt_bytes(v: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let f = v as f64;
+    if f >= GIB {
+        format!("{:.2} GB", f / GIB)
+    } else if f >= MIB {
+        format!("{:.1} MB", f / MIB)
+    } else if f >= KIB {
+        format!("{:.1} KB", f / KIB)
+    } else {
+        format!("{v} B")
+    }
+}
+
+fn fmt_traffic(rx: Option<u64>, tx: Option<u64>) -> String {
+    match (rx, tx) {
+        (Some(r), Some(t)) => format!("↓ {} · ↑ {}", fmt_bytes(r), fmt_bytes(t)),
+        (Some(r), None) => format!("↓ {}", fmt_bytes(r)),
+        (None, Some(t)) => format!("↑ {}", fmt_bytes(t)),
+        (None, None) => "—".into(),
     }
 }
 
@@ -778,6 +894,28 @@ fn sub_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 fn dot(ui: &mut egui::Ui, color: egui::Color32, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), size * 0.5, color);
+}
+
+fn pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    let bg = if color == GOOD {
+        egui::Color32::from_rgb(20, 48, 40)
+    } else if color == WARN {
+        egui::Color32::from_rgb(48, 36, 22)
+    } else if color == DANGER {
+        egui::Color32::from_rgb(48, 26, 32)
+    } else if color == ACCENT {
+        egui::Color32::from_rgb(22, 39, 64)
+    } else {
+        CARD
+    };
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0_f32, color))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(11.0).strong().color(color));
+        });
 }
 
 fn card_header(ui: &mut egui::Ui, title: &str, right: Option<&str>, dot_color: egui::Color32) {
@@ -3754,9 +3892,322 @@ impl App {
             }
         });
         ui.add_space(10.0);
+
+        let audio = &shared.audio;
+        card(ui, |ui| {
+            card_header(
+                ui,
+                "音频输出（Windows Core Audio）",
+                Some("默认播放设备 · 只读枚举"),
+                ACCENT,
+            );
+            ui.add_space(6.0);
+            if !audio.available {
+                let msg = if audio.device_name.is_none() && audio.devices.is_empty() {
+                    "未读取到可用的默认播放设备（Core Audio 不可用、未连接输出设备，或仍在读取中）"
+                } else {
+                    "默认播放设备当前不可控（Core Audio 音量接口不可用）"
+                };
+                ui.label(egui::RichText::new(msg).size(12.5).color(WARN));
+                ui.add_space(4.0);
+            }
+            let dev_name = audio.device_name.as_deref().unwrap_or("—");
+            kv_row(
+                ui,
+                "默认播放设备",
+                dev_name,
+                if audio.available { GOOD } else { MUTED },
+            );
+            let ch_txt = match audio.channels {
+                Some(c) => format!("{c} 声道"),
+                None => "—".into(),
+            };
+            kv_row(ui, "声道", &ch_txt, TEXT);
+            let muted = audio.muted.unwrap_or(false);
+            let vol_cur = audio
+                .volume_pct
+                .map(|v| format!("{v}%"))
+                .unwrap_or_else(|| "—".into());
+            kv_row(
+                ui,
+                "当前音量 / 静音",
+                &format!("{vol_cur} · {}", if muted { "已静音" } else { "未静音" }),
+                if muted { WARN } else { TEXT },
+            );
+            ui.add_space(6.0);
+            progress(
+                ui,
+                self.audio_volume / 100.0,
+                if muted { WARN } else { ACCENT },
+                8.0,
+            );
+            ui.add_space(6.0);
+            ui.spacing_mut().slider_width = (ui.available_width() - 80.0).max(140.0);
+            let resp = ui.add(
+                egui::Slider::new(&mut self.audio_volume, 0.0..=100.0)
+                    .step_by(1.0)
+                    .suffix("%"),
+            );
+            if resp.changed() {
+                self.audio_dirty = true;
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!pending, |ui| {
+                    if primary_button(ui, "应用音量").clicked() {
+                        let _ = tx.send(Command::AudioVolume(
+                            self.audio_volume.round().clamp(0.0, 100.0) as u8,
+                        ));
+                        self.audio_dirty = false;
+                    }
+                    ui.label(egui::RichText::new("快捷").size(12.0).color(MUTED));
+                    for v in [20u8, 50, 75, 100] {
+                        let active = audio.volume_pct == Some(v);
+                        if chip(ui, &format!("{v}%"), active).clicked() {
+                            self.audio_volume = v as f32;
+                            self.audio_dirty = false;
+                            let _ = tx.send(Command::AudioVolume(v));
+                        }
+                    }
+                    if ghost_button(ui, "恢复当前值").clicked() {
+                        if let Some(v) = audio.volume_pct {
+                            self.audio_volume = v as f32;
+                            self.audio_dirty = false;
+                        }
+                    }
+                });
+                if self.audio_dirty && !pending {
+                    ui.label(egui::RichText::new("有未应用的修改").size(11.5).color(WARN));
+                }
+            });
+            ui.add_space(6.0);
+            sub_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    dot(ui, if muted { WARN } else { GOOD }, 8.0);
+                    ui.label(
+                        egui::RichText::new(if muted { "已静音" } else { "未静音" })
+                            .size(13.5)
+                            .strong()
+                            .color(if muted { WARN } else { GOOD }),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_enabled_ui(!pending, |ui| {
+                            let label = if muted { "取消静音" } else { "静音" };
+                            let (fill, stroke, text_col) = if muted {
+                                (ACCENT, ACCENT, INK)
+                            } else {
+                                (egui::Color32::from_rgb(48, 36, 22), WARN, WARN)
+                            };
+                            let btn = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new(label).size(13.0).strong().color(text_col),
+                                )
+                                .fill(fill)
+                                .stroke(egui::Stroke::new(1.0_f32, stroke))
+                                .corner_radius(8)
+                                .min_size(egui::vec2(0.0, 30.0)),
+                            );
+                            if btn.clicked() {
+                                let _ = tx.send(Command::AudioMute(!muted));
+                            }
+                        });
+                    });
+                });
+                ui.label(
+                    egui::RichText::new("点击切换默认播放设备的静音状态")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            });
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("活动播放设备").size(12.0).strong().color(TEXT));
+            if audio.devices.is_empty() {
+                ui.label(
+                    egui::RichText::new("未枚举到活动播放设备")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            } else {
+                for dev in &audio.devices {
+                    ui.horizontal(|ui| {
+                        dot(ui, if dev.is_default { GOOD } else { MUTED }, 7.0);
+                        ui.label(
+                            egui::RichText::new(&dev.name)
+                                .size(12.5)
+                                .strong()
+                                .color(if dev.is_default { TEXT } else { MUTED }),
+                        );
+                        if dev.is_default {
+                            pill(ui, "默认", GOOD);
+                        }
+                    });
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "默认播放设备可在 Windows 声音设置中切换；此处控制默认输出设备音量/静音",
+                )
+                .size(11.5)
+                .color(MUTED),
+            );
+            for note in &audio.notes {
+                ui.label(
+                    egui::RichText::new(format!("· {note}"))
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            }
+        });
+        ui.add_space(10.0);
+
+        let sb = &shared.sb;
+        card(ui, |ui| {
+            card_header(
+                ui,
+                "Sound Blaster Connect",
+                Some("Creative UWP · UI Automation"),
+                PURPLE,
+            );
+            ui.add_space(6.0);
+            if !sb.installed {
+                ui.label(
+                    egui::RichText::new(
+                        "未检测到 Sound Blaster Connect（CreativeTechnologyLtd.SoundBlasterConnect）UWP 包；请先安装 Creative 官方应用与 APO 驱动。",
+                    )
+                    .size(12.5)
+                    .color(WARN),
+                );
+                ui.add_space(4.0);
+            }
+            ui.horizontal_wrapped(|ui| {
+                pill(
+                    ui,
+                    if sb.installed { "已安装" } else { "未安装" },
+                    if sb.installed { GOOD } else { MUTED },
+                );
+                pill(
+                    ui,
+                    if sb.app_running { "应用运行中" } else { "应用未运行" },
+                    if sb.app_running { GOOD } else { MUTED },
+                );
+                pill(
+                    ui,
+                    if sb.service_running { "服务运行中" } else { "服务未运行" },
+                    if sb.service_running { GOOD } else { WARN },
+                );
+            });
+            ui.add_space(6.0);
+            let enabled = sb.enabled;
+            sub_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (on_txt, on_col) = match enabled {
+                        Some(true) => ("开", GOOD),
+                        Some(false) => ("关", MUTED),
+                        None => ("—", MUTED),
+                    };
+                    dot(ui, if enabled == Some(true) { GOOD } else { MUTED }, 8.0);
+                    ui.label(
+                        egui::RichText::new("BlasterX Acoustic Engine 主开关")
+                            .size(13.5)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.label(egui::RichText::new(on_txt).size(14.0).strong().color(on_col));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_enabled_ui(!pending && sb.installed, |ui| {
+                            let label = match enabled {
+                                Some(true) => "关闭",
+                                Some(false) => "开启",
+                                None => "开启主开关",
+                            };
+                            if primary_button(ui, label).clicked() {
+                                let target = !enabled.unwrap_or(false);
+                                let _ = tx.send(Command::SbSetEnabled(target));
+                            }
+                        });
+                    });
+                });
+                ui.label(
+                    egui::RichText::new(match enabled {
+                        Some(true) => "当前已开启 · 点击关闭",
+                        Some(false) => "当前已关闭 · 点击开启",
+                        None => "未能读取当前状态 · 可尝试点击开启主开关",
+                    })
+                    .size(11.0)
+                    .color(MUTED),
+                );
+            });
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("配置文件（SBX Profile）")
+                    .size(12.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            if sb.profiles.is_empty() {
+                ui.label(
+                    egui::RichText::new("未读取到可用配置文件（应用未运行或未安装）")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            } else {
+                ui.add_enabled_ui(!pending && sb.installed, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for profile in &sb.profiles {
+                            let active = sb.profile.as_deref() == Some(profile.as_str());
+                            if chip(ui, profile, active).clicked() {
+                                let _ = tx.send(Command::SbSetProfile(profile.clone()));
+                            }
+                        }
+                    });
+                });
+            }
+            let cur_prof = sb
+                .profile
+                .as_deref()
+                .unwrap_or("—（应用未运行时无法实时读取）");
+            kv_row(
+                ui,
+                "当前配置",
+                cur_prof,
+                if sb.profile.is_some() { PURPLE } else { MUTED },
+            );
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!pending && sb.installed, |ui| {
+                if primary_button(ui, "打开 Sound Blaster Connect").clicked() {
+                    let _ = tx.send(Command::SbLaunch);
+                }
+            });
+            ui.add_space(6.0);
+            if let Some(dev) = sb.active_device.as_deref() {
+                kv_row(ui, "活动播放端点", dev, TEXT);
+            }
+            ui.label(
+                egui::RichText::new(
+                    "通过官方 Sound Blaster Connect 应用/UI Automation 切换 SBX 音效与配置，操作时可能短暂弹出官方应用窗口",
+                )
+                .size(11.5)
+                .color(MUTED),
+            );
+            for note in &sb.notes {
+                ui.label(
+                    egui::RichText::new(format!("· {note}"))
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            }
+        });
+        ui.add_space(10.0);
     }
 
-    fn page_hardware(ui: &mut egui::Ui, s: &EcSnapshot, shared: &Shared) {
+    fn page_hardware(
+        ui: &mut egui::Ui,
+        s: &EcSnapshot,
+        pending: bool,
+        tx: &Sender<Command>,
+        shared: &Shared,
+    ) {
         let inv = &s.inventory;
         card(ui, |ui| {
             card_header(ui, "平台", None, ACCENT);
@@ -3776,6 +4227,197 @@ impl App {
             kv_row(ui, "主板厂商", &clean_field(&inv.board_manufacturer), TEXT);
             kv_row(ui, "主板型号", &clean_field(&inv.board_product), TEXT);
             kv_row(ui, "BIOS 版本", &clean_field(&inv.bios_version), TEXT);
+        });
+        ui.add_space(10.0);
+
+        card(ui, |ui| {
+            let cnt = format!("{} 个适配器", shared.net.len());
+            ui.horizontal(|ui| {
+                dot(ui, ACCENT, 8.0);
+                ui.label(
+                    egui::RichText::new("网络适配器（网卡）")
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.label(egui::RichText::new(cnt.as_str()).size(11.0).color(MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_enabled_ui(!pending, |ui| {
+                        let btn = ui.add(
+                            egui::Button::new(egui::RichText::new("刷新").size(12.5).color(TEXT))
+                                .corner_radius(8)
+                                .min_size(egui::vec2(0.0, 28.0)),
+                        );
+                        if btn.clicked() {
+                            let _ = tx.send(Command::RefreshNet);
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+            if shared.net.is_empty() {
+                ui.label(
+                    egui::RichText::new("未枚举到网卡（可能需要管理员权限）")
+                        .size(12.5)
+                        .color(WARN),
+                );
+            }
+            for adapter in &shared.net {
+                let st_col = if adapter.is_up {
+                    GOOD
+                } else if adapter.admin_up {
+                    WARN
+                } else {
+                    MUTED
+                };
+                let st_txt = if !adapter.status.trim().is_empty() {
+                    clean_field(&adapter.status)
+                } else if adapter.is_up {
+                    "Up".into()
+                } else if adapter.admin_up {
+                    "Disconnected".into()
+                } else {
+                    "Disabled".into()
+                };
+                sub_card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        dot(ui, st_col, 8.0);
+                        ui.label(
+                            egui::RichText::new(clean_field(&adapter.name))
+                                .size(13.5)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        pill(ui, &st_txt, st_col);
+                        if adapter.wireless {
+                            pill(ui, "WLAN", ACCENT);
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(clean_field(&adapter.description))
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                    ui.add_space(4.0);
+                    let admin_txt = if adapter.admin_up { "已启用" } else { "已禁用" };
+                    kv_row(
+                        ui,
+                        "管理状态",
+                        admin_txt,
+                        if adapter.admin_up { GOOD } else { WARN },
+                    );
+                    let speed = if adapter.link_speed.trim().is_empty() {
+                        "—".to_string()
+                    } else {
+                        clean_field(&adapter.link_speed)
+                    };
+                    kv_row(ui, "速率", &speed, TEXT);
+                    let mac = if adapter.mac.trim().is_empty() {
+                        "—".to_string()
+                    } else {
+                        clean_field(&adapter.mac)
+                    };
+                    kv_row(ui, "MAC", &mac, TEXT);
+                    let v4 = if adapter.ipv4.is_empty() {
+                        "—".into()
+                    } else {
+                        adapter.ipv4.join(", ")
+                    };
+                    kv_block(ui, "IPv4", &v4, TEXT);
+                    let v6 = if adapter.ipv6.is_empty() {
+                        "—".into()
+                    } else {
+                        let mut s = adapter
+                            .ipv6
+                            .iter()
+                            .take(2)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if adapter.ipv6.len() > 2 {
+                            let _ = write!(s, " 等 {} 项", adapter.ipv6.len());
+                        }
+                        s
+                    };
+                    kv_block(ui, "IPv6", &v6, TEXT);
+                    let gw = if adapter.gateways.is_empty() {
+                        "—".into()
+                    } else {
+                        adapter.gateways.join(", ")
+                    };
+                    kv_block(ui, "网关", &gw, TEXT);
+                    let dns = if adapter.dns.is_empty() {
+                        "—".into()
+                    } else {
+                        adapter.dns.join(", ")
+                    };
+                    kv_block(ui, "DNS", &dns, TEXT);
+                    kv_row(ui, "DHCP", if adapter.dhcp { "是" } else { "否" }, TEXT);
+                    if adapter.wireless {
+                        let ssid = adapter
+                            .ssid
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("未连接");
+                        let sig = adapter
+                            .signal_pct
+                            .map(|p| format!("{p}%"))
+                            .unwrap_or_else(|| "—".into());
+                        kv_row(ui, "无线 SSID / 信号", &format!("{ssid} · {sig}"), TEXT);
+                    }
+                    if adapter.rx_bytes.is_some() || adapter.tx_bytes.is_some() {
+                        let traffic = fmt_traffic(adapter.rx_bytes, adapter.tx_bytes);
+                        kv_row(ui, "流量（接收 / 发送）", &traffic, TEXT);
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled_ui(!pending, |ui| {
+                            let (label, fill, stroke, text_col) = if adapter.admin_up {
+                                (
+                                    "禁用网卡",
+                                    egui::Color32::from_rgb(48, 36, 22),
+                                    WARN,
+                                    WARN,
+                                )
+                            } else {
+                                ("启用网卡", ACCENT, ACCENT, INK)
+                            };
+                            let btn = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(text_col),
+                                )
+                                .fill(fill)
+                                .stroke(egui::Stroke::new(1.0_f32, stroke))
+                                .corner_radius(8)
+                                .min_size(egui::vec2(0.0, 30.0)),
+                            );
+                            if btn.clicked() {
+                                let _ = tx.send(Command::NetAdapterEnabled {
+                                    name: adapter.name.clone(),
+                                    enabled: !adapter.admin_up,
+                                });
+                            }
+                        });
+                        if adapter.wireless && adapter.is_up {
+                            ui.label(
+                                egui::RichText::new("禁用 WLAN 会断开当前无线网络")
+                                    .size(11.5)
+                                    .color(WARN),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
+            ui.label(
+                egui::RichText::new("启用/禁用网卡需要管理员权限；操作会短暂中断该网卡的网络连接")
+                    .size(11.5)
+                    .color(MUTED),
+            );
         });
         ui.add_space(10.0);
 
@@ -4323,6 +4965,95 @@ impl App {
         ui.add_space(10.0);
 
         card(ui, |ui| {
+            card_header(
+                ui,
+                "音频 / Sound Blaster / 网络适配器",
+                Some("只读探测结果"),
+                ACCENT,
+            );
+            ui.add_space(4.0);
+            let aud = &shared.audio;
+            let aud_txt = match aud.device_name.as_deref() {
+                Some(name) if aud.available => name.to_string(),
+                Some(name) => format!("{name}（不可控）"),
+                None => "未检测到".into(),
+            };
+            kv_row(
+                ui,
+                "默认播放设备",
+                &aud_txt,
+                if aud.available { GOOD } else { MUTED },
+            );
+            let vol_txt = match (aud.volume_pct, aud.muted) {
+                (Some(v), Some(m)) => format!("{v}% · {}", if m { "已静音" } else { "未静音" }),
+                (Some(v), None) => format!("{v}%"),
+                (None, Some(m)) => format!("— · {}", if m { "已静音" } else { "未静音" }),
+                (None, None) => "—".into(),
+            };
+            kv_row(ui, "默认设备音量 / 静音", &vol_txt, TEXT);
+            kv_row(
+                ui,
+                "活动播放设备数",
+                &format!("{} 个", aud.devices.len()),
+                TEXT,
+            );
+            let sb = &shared.sb;
+            kv_row(
+                ui,
+                "Sound Blaster Connect",
+                if sb.installed { "已安装" } else { "未安装" },
+                if sb.installed { GOOD } else { WARN },
+            );
+            let sb_on = match sb.enabled {
+                Some(true) => "开",
+                Some(false) => "关",
+                None => "—",
+            };
+            kv_row(
+                ui,
+                "SB 主开关",
+                sb_on,
+                if sb.enabled == Some(true) { GOOD } else { MUTED },
+            );
+            kv_row(
+                ui,
+                "SB 当前配置",
+                sb.profile.as_deref().unwrap_or("—"),
+                if sb.profile.is_some() { PURPLE } else { MUTED },
+            );
+            let up_count = shared.net.iter().filter(|a| a.is_up).count();
+            kv_row(
+                ui,
+                "网络适配器",
+                &format!("{} 个 · 已连接 {} 个", shared.net.len(), up_count),
+                if up_count > 0 {
+                    GOOD
+                } else if shared.net.is_empty() {
+                    WARN
+                } else {
+                    MUTED
+                },
+            );
+            let active_names: Vec<&str> = shared
+                .net
+                .iter()
+                .filter(|a| a.is_up)
+                .map(|a| a.name.as_str())
+                .collect();
+            let names_txt = if active_names.is_empty() {
+                if shared.net.is_empty() {
+                    "未枚举到".to_string()
+                } else {
+                    "无已连接网卡".to_string()
+                }
+            } else {
+                active_names.join(" / ")
+            };
+            kv_block(ui, "已连接网卡", &names_txt, TEXT);
+        });
+        ui.add_space(10.0);
+
+        card(ui, |ui| {
             card_header(ui, "诊断与支持", None, GOOD);
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -4616,6 +5347,151 @@ fn build_report(s: &EcSnapshot, elevated: bool, pending: bool, shared: &Shared) 
             None => "—".into(),
         }
     );
+    let _ = writeln!(out);
+    let aud = &shared.audio;
+    let _ = writeln!(out, "[音频]");
+    let _ = writeln!(
+        out,
+        "Core Audio 可用: {}",
+        if aud.available { "是" } else { "否" }
+    );
+    let _ = writeln!(
+        out,
+        "默认播放设备: {}",
+        aud.device_name.as_deref().unwrap_or("—")
+    );
+    let _ = writeln!(
+        out,
+        "音量: {} / 静音: {} / 声道: {}",
+        aud.volume_pct
+            .map(|v| format!("{v}%"))
+            .unwrap_or_else(|| "—".into()),
+        match aud.muted {
+            Some(true) => "是",
+            Some(false) => "否",
+            None => "—",
+        },
+        aud.channels
+            .map(|c| format!("{c}"))
+            .unwrap_or_else(|| "—".into())
+    );
+    for d in &aud.devices {
+        let _ = writeln!(
+            out,
+            "活动播放设备: {}{}",
+            d.name,
+            if d.is_default { "（默认）" } else { "" }
+        );
+    }
+    for note in &aud.notes {
+        let _ = writeln!(out, "  - {note}");
+    }
+    let sb = &shared.sb;
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[Sound Blaster Connect]");
+    let _ = writeln!(out, "已安装: {}", if sb.installed { "是" } else { "否" });
+    let _ = writeln!(out, "应用运行: {}", if sb.app_running { "是" } else { "否" });
+    let _ = writeln!(out, "服务运行: {}", if sb.service_running { "是" } else { "否" });
+    let _ = writeln!(
+        out,
+        "主开关: {}",
+        match sb.enabled {
+            Some(true) => "开",
+            Some(false) => "关",
+            None => "—",
+        }
+    );
+    let _ = writeln!(
+        out,
+        "当前配置: {} / 可用配置: {}",
+        sb.profile.as_deref().unwrap_or("—"),
+        if sb.profiles.is_empty() {
+            "—".to_string()
+        } else {
+            sb.profiles.join(" / ")
+        }
+    );
+    let _ = writeln!(
+        out,
+        "活动设备: {}",
+        sb.active_device.as_deref().unwrap_or("—")
+    );
+    for note in &sb.notes {
+        let _ = writeln!(out, "  - {note}");
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[网络适配器]");
+    let _ = writeln!(
+        out,
+        "适配器数量: {}（已连接 {}）",
+        shared.net.len(),
+        shared.net.iter().filter(|a| a.is_up).count()
+    );
+    for a in &shared.net {
+        let _ = writeln!(
+            out,
+            "网卡: {} | {} | {} | 管理={} | 速率={} | MAC={} | IPv4={} | IPv6={} | 网关={} | DNS={} | DHCP={}{}{}",
+            a.name,
+            a.status,
+            if a.is_up { "已连接" } else { "未连接" },
+            if a.admin_up { "启用" } else { "禁用" },
+            if a.link_speed.trim().is_empty() {
+                "—"
+            } else {
+                a.link_speed.as_str()
+            },
+            if a.mac.trim().is_empty() {
+                "—"
+            } else {
+                a.mac.as_str()
+            },
+            if a.ipv4.is_empty() {
+                "—".to_string()
+            } else {
+                a.ipv4.join(",")
+            },
+            if a.ipv6.is_empty() {
+                "—".to_string()
+            } else {
+                a.ipv6.join(",")
+            },
+            if a.gateways.is_empty() {
+                "—".to_string()
+            } else {
+                a.gateways.join(",")
+            },
+            if a.dns.is_empty() {
+                "—".to_string()
+            } else {
+                a.dns.join(",")
+            },
+            if a.dhcp { "是" } else { "否" },
+            if a.wireless {
+                format!(
+                    " | 无线 SSID={} 信号={}",
+                    a.ssid.as_deref().unwrap_or("—"),
+                    a.signal_pct
+                        .map(|p| format!("{p}%"))
+                        .unwrap_or_else(|| "—".into())
+                )
+            } else {
+                String::new()
+            },
+            if a.rx_bytes.is_some() || a.tx_bytes.is_some() {
+                format!(
+                    " | 流量 接收={} 发送={}",
+                    a.rx_bytes
+                        .map(fmt_bytes)
+                        .unwrap_or_else(|| "—".into()),
+                    a.tx_bytes
+                        .map(fmt_bytes)
+                        .unwrap_or_else(|| "—".into())
+                )
+            } else {
+                String::new()
+            }
+        );
+    }
     let _ = writeln!(out);
     let _ = writeln!(out, "[硬件摘要]");
     let _ = writeln!(out, "处理器: {}", clean_field(&s.inventory.cpu_name));
@@ -4925,6 +5801,24 @@ impl eframe::App for App {
         let message = view.message.clone();
         let error = view.error;
 
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if !tray::exit_requested() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                tray::stop();
+            }
+        }
+        tray::set_modes(
+            snapshot.power_mode.map(|m| m.code()),
+            snapshot.fan_mode.map(|m| m.code()),
+        );
+
+        if !self.audio_dirty && !pending {
+            if let Some(pct) = view.audio.volume_pct {
+                self.audio_volume = pct as f32;
+            }
+        }
         if !self.kb_dirty {
             if let (Some(l), Some(m), Some(r)) =
                 (snapshot.kb_left, snapshot.kb_mid, snapshot.kb_right)
@@ -5068,12 +5962,12 @@ impl eframe::App for App {
                 .rect_filled(sep_rect, egui::CornerRadius::same(0), STROKE);
             ui.add_space(10.0);
 
+            let content_width = (ui.available_width() - 14.0).max(240.0);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let page_width = ui.available_width();
-                    ui.set_min_width(page_width);
-                    ui.set_max_width(page_width);
+                    ui.set_min_width(content_width);
+                    ui.set_max_width(content_width);
                     if !snapshot.available {
                         egui::Frame::group(ui.style())
                             .fill(egui::Color32::from_rgb(48, 36, 22))
@@ -5097,7 +5991,9 @@ impl eframe::App for App {
                         Page::Cooling => self.page_cooling(ui, &snapshot, pending, &tx),
                         Page::Keyboard => self.page_keyboard(ui, &snapshot, pending, &tx),
                         Page::Display => self.page_display(ui, &snapshot, pending, &tx, &view),
-                        Page::Hardware => Self::page_hardware(ui, &snapshot, &view),
+                        Page::Hardware => {
+                            Self::page_hardware(ui, &snapshot, pending, &tx, &view)
+                        }
                         Page::Diagnostics => {
                             self.page_diagnostics(ui, ctx, &snapshot, pending, &view)
                         }

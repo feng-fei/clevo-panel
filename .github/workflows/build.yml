@@ -25,3 +25,22 @@ jobs:
           name: clevo-panel-windows-x64
           path: target/release/clevo-panel.exe
           if-no-files-found: error
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            $found = Get-ChildItem "C:\Program Files (x86)\Inno Setup*","C:\Program Files\Inno Setup*" -Recurse -Filter ISCC.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $iscc = $found.FullName }
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found" }
+          & $iscc "installer\clevo-control-center.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clevo-control-center-installer
+          path: dist/ClevoControlCenter-Setup-*.exe
+          if-no-files-found: error

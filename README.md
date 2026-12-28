@@ -1,5 +1,13 @@
 # Clevo Control Center
 
+## 安装与启动
+
+- 下载 GitHub Actions 产物中的安装包 `ClevoControlCenter-Setup-0.2.0.exe`，双击运行；
+- 安装程序会创建**开始菜单**和**桌面快捷方式**，之后直接从快捷方式打开，无需终端；
+- 程序默认关闭主窗口时**最小化到右下角系统托盘**后台运行；右键托盘图标可快速切换电源模式/风扇模式，或选择“显示主窗口/退出”；
+- 需要硬件控制权限时程序会自动请求管理员提权（UAC）。
+
+
 Standalone Windows hardware control center for Clevo laptops (tested on Terrans Force T1000 / i7-8750H / GTX 1070 Max-Q), built with Rust + egui. It uses PawnIO (EC RAM + Intel MSR), the Clevo `CLEVO_GET` ACPI-WMI interface, NVML and standard Windows APIs.
 
 ## Pages
@@ -9,8 +17,8 @@ Standalone Windows hardware control center for Clevo laptops (tested on Terrans 
 - **性能调优** — **CPU tuning**: PL1/PL2 power limits (MSR `0x610`), 1–6 active-core turbo ratio limits (MSR `0x1AD`), core voltage offset via OC Mailbox (MSR `0x150`, runtime-probed); **GPU tuning**: NVML core/memory clock offsets with conservative OEM caps (core −200..+700 MHz, memory −300..+300 MHz), apply/reset, session-only with warnings.
 - **散热风扇** — fan modes (Auto / Max / Silent / MAX-Q), fan speed offset 0–100%, custom 4-point CPU/GPU fan curves with live curve preview and restore-default.
 - **键盘背光** — three-zone RGB colors, lighting modes, five brightness levels and backlight sleep timeout.
-- **屏幕与外设** — display brightness (WMI), screen off, display resolution/refresh-rate mode switching, adaptive brightness and AC/DC brightness, WiFi/Bluetooth radio switches (Windows Radio API), touchpad/camera/left-Win switches and panel info.
-- **硬件与 I2C** — CPU/board/BIOS/GPU/RAM module inventory, display identification, SMBus/I2C controller and touchpad topology, Clevo firmware capability (read-only), EC register table and fan curve table.
+- **屏幕与外设** — display brightness (WMI), screen off, display resolution/refresh-rate mode switching, adaptive brightness and AC/DC brightness, WiFi/Bluetooth radio switches (Windows Radio API), **audio output volume/mute/default device + active playback device list**, **Sound Blaster Connect SBX master switch / profiles / launch**, touchpad/camera/left-Win switches and panel info.
+- **硬件与 I2C** — CPU/board/BIOS/GPU/RAM module inventory, display identification, **network adapters with status/link speed/MAC/IP/DNS/SSID/traffic and enable/disable control**, SMBus/I2C controller and touchpad topology, Clevo firmware capability (read-only), EC register table and fan curve table.
 - **诊断** — EC/PawnIO/WMI status, CPU/GPU tuning status, radio/display status, persistence location and copyable diagnostic report.
 
 ## Requirements
