@@ -3774,7 +3774,7 @@ impl App {
                 });
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("结论：驱动已原生暴露 5 指 Precision Touchpad（无需替换驱动）。上述设置写入 HKCU 并读回校验；如需自定义多指手势，可在用户态用 RawInput（Usage 0x0D/0x05）解析触点，无需重写 Synaptics SMBus 驱动。")
+                    egui::RichText::new("结论：驱动已原生暴露 5 指 Precision Touchpad（无需替换驱动）。上述设置经 SystemParametersInfo(SPI_SETTOUCHPADPARAMETERS) 实时应用并读回校验（旧版系统回退 HKCU）；如需自定义多指手势，可在用户态用 RawInput（Usage 0x0D/0x05）解析触点，无需重写 Synaptics SMBus 驱动。")
                         .size(11.5)
                         .color(MUTED),
                 );

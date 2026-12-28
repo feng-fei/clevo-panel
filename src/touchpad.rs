@@ -21,7 +21,9 @@
 //! - User settings are stored in HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\
 //!   PrecisionTouchPad (TapsEnabled, ScrollDirection, ...). Only the documented user
 //!   settings below are writable here, always with range validation and read-back.
-//!   Legacy Synaptics SynTP values are exposed read-only.
+//!   On Windows 11 24H2+ they are applied live via SystemParametersInfo
+//!   (SPI_SETTOUCHPADPARAMETERS); direct registry writes alone are cached and only
+//!   take effect after sign-in/reboot. Legacy Synaptics SynTP values are read-only.
 
 use std::ffi::c_void;
 use std::mem::size_of;
