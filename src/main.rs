@@ -49,11 +49,12 @@ enum Page {
     Keyboard,
     Display,
     Audio,
+    Network,
     Hardware,
     Diagnostics,
 }
 
-const PAGES: [Page; 9] = [
+const PAGES: [Page; 10] = [
     Page::Overview,
     Page::Power,
     Page::Tuning,
@@ -61,6 +62,7 @@ const PAGES: [Page; 9] = [
     Page::Keyboard,
     Page::Display,
     Page::Audio,
+    Page::Network,
     Page::Hardware,
     Page::Diagnostics,
 ];
@@ -75,6 +77,7 @@ impl Page {
             Self::Keyboard => "键盘背光",
             Self::Display => "屏幕与外设",
             Self::Audio => "音频",
+            Self::Network => "网络",
             Self::Hardware => "硬件与 I2C",
             Self::Diagnostics => "诊断",
         }
@@ -89,7 +92,8 @@ impl Page {
             Self::Keyboard => "三分区 RGB · 亮度档位 · 灯效 · 休眠",
             Self::Display => "屏幕亮度 · 设备开关 · 显示面板信息",
             Self::Audio => "音量与静音 · 默认播放设备 · Sound Blaster Connect",
-            Self::Hardware => "平台 · 内存 · 显卡 · 网卡 · SMBus 拓扑 · EC 寄存器",
+            Self::Network => "网卡状态 · 速率 · MAC/IP/DNS · 无线 SSID · 启用/禁用",
+            Self::Hardware => "平台 · 内存 · 显卡 · SMBus 拓扑 · EC 寄存器",
             Self::Diagnostics => "运行状态 · 诊断报告导出 · 注意事项",
         }
     }
@@ -3612,133 +3616,6 @@ impl App {
         ui.add_space(10.0);
 
         card(ui, |ui| {
-            card_header(ui, "无线与蓝牙开关", Some("Windows 无线电 API"), ACCENT);
-            ui.add_space(6.0);
-            let ordered: Vec<&sysctl::RadioSwitch> = shared
-                .radios
-                .iter()
-                .filter(|r| r.kind == "wifi")
-                .chain(shared.radios.iter().filter(|r| r.kind == "bluetooth"))
-                .collect();
-            if ordered.is_empty() {
-                ui.horizontal(|ui| {
-                    dot(
-                        ui,
-                        match s.wifi_on {
-                            Some(true) => GOOD,
-                            _ => MUTED,
-                        },
-                        10.0,
-                    );
-                    ui.label(
-                        egui::RichText::new(fmt_bool(s.wifi_on, "WiFi 已开启", "WiFi 已关闭"))
-                            .size(14.0)
-                            .strong()
-                            .color(match s.wifi_on {
-                                Some(true) => GOOD,
-                                _ => MUTED,
-                            }),
-                    );
-                });
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new("未读取到 Windows 无线电设备（需要管理员权限）")
-                        .size(11.5)
-                        .color(WARN),
-                );
-            } else {
-                for radio in ordered {
-                    let is_wifi = radio.kind == "wifi";
-                    let kind_label = if is_wifi { "WiFi" } else { "蓝牙" };
-                    let (state_txt, state_col) = if radio.on {
-                        ("开", GOOD)
-                    } else {
-                        ("关", MUTED)
-                    };
-                    sub_card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            dot(ui, if radio.on { GOOD } else { MUTED }, 8.0);
-                            ui.label(
-                                egui::RichText::new(kind_label)
-                                    .size(13.5)
-                                    .strong()
-                                    .color(TEXT),
-                            );
-                            ui.label(
-                                egui::RichText::new(&radio.name)
-                                    .size(11.5)
-                                    .color(MUTED),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(state_txt)
-                                            .size(13.0)
-                                            .strong()
-                                            .color(state_col),
-                                    );
-                                },
-                            );
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let btn_txt = if radio.on {
-                                format!("关闭 {kind_label}")
-                            } else {
-                                format!("开启 {kind_label}")
-                            };
-                            let (fill, stroke, text_col) = if radio.on {
-                                (
-                                    egui::Color32::from_rgb(48, 36, 22),
-                                    WARN,
-                                    WARN,
-                                )
-                            } else {
-                                (ACCENT, ACCENT, INK)
-                            };
-                            let btn = ui.add(
-                                egui::Button::new(
-                                    egui::RichText::new(btn_txt)
-                                        .size(13.0)
-                                        .strong()
-                                        .color(text_col),
-                                )
-                                .fill(fill)
-                                .stroke(egui::Stroke::new(1.0_f32, stroke))
-                                .corner_radius(8)
-                                .min_size(egui::vec2(0.0, 30.0)),
-                            );
-                            if btn.clicked() && !pending {
-                                if is_wifi {
-                                    let _ = tx.send(Command::SetWifi(!radio.on));
-                                } else {
-                                    let _ = tx.send(Command::SetBluetooth(!radio.on));
-                                }
-                            }
-                            ui.label(
-                                egui::RichText::new(if radio.on {
-                                    "点击关闭无线电"
-                                } else {
-                                    "点击开启无线电"
-                                })
-                                .size(11.0)
-                                .color(MUTED),
-                            );
-                        });
-                    });
-                }
-            }
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("关闭 WiFi 会断开无线网络，可在 2 秒后重新开启")
-                    .size(11.5)
-                    .color(MUTED),
-            );
-        });
-        ui.add_space(10.0);
-
-        card(ui, |ui| {
             card_header(
                 ui,
                 "自适应亮度与 AC/DC 亮度",
@@ -4215,32 +4092,165 @@ impl App {
         ui.add_space(10.0);
     }
 
-    fn page_hardware(
+    fn page_network(
         ui: &mut egui::Ui,
         s: &EcSnapshot,
         pending: bool,
         tx: &Sender<Command>,
         shared: &Shared,
     ) {
-        let inv = &s.inventory;
         card(ui, |ui| {
-            card_header(ui, "平台", None, ACCENT);
+            card_header(ui, "无线与蓝牙开关", Some("Windows 无线电 API"), ACCENT);
             ui.add_space(6.0);
-            kv_row(ui, "处理器", &clean_field(&inv.cpu_name), TEXT);
-            let ct = match (inv.cpu_cores, inv.cpu_threads) {
-                (c, t) if c > 0 || t > 0 => format!("{c} 核 / {t} 线程"),
-                _ => "—".into(),
-            };
-            kv_row(ui, "核心 / 线程", &ct, TEXT);
-            let mhz = if inv.cpu_max_mhz > 0 {
-                format!("{} MHz", inv.cpu_max_mhz)
+            let ordered: Vec<&sysctl::RadioSwitch> = shared
+                .radios
+                .iter()
+                .filter(|r| r.kind == "wifi")
+                .chain(shared.radios.iter().filter(|r| r.kind == "bluetooth"))
+                .collect();
+            if ordered.is_empty() {
+                ui.horizontal(|ui| {
+                    dot(
+                        ui,
+                        match s.wifi_on {
+                            Some(true) => GOOD,
+                            _ => MUTED,
+                        },
+                        10.0,
+                    );
+                    ui.label(
+                        egui::RichText::new(fmt_bool(s.wifi_on, "WiFi 已开启", "WiFi 已关闭"))
+                            .size(14.0)
+                            .strong()
+                            .color(match s.wifi_on {
+                                Some(true) => GOOD,
+                                _ => MUTED,
+                            }),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("未读取到 Windows 无线电设备（需要管理员权限）")
+                        .size(11.5)
+                        .color(WARN),
+                );
             } else {
-                "—".into()
-            };
-            kv_row(ui, "最高频率", &mhz, TEXT);
-            kv_row(ui, "主板厂商", &clean_field(&inv.board_manufacturer), TEXT);
-            kv_row(ui, "主板型号", &clean_field(&inv.board_product), TEXT);
-            kv_row(ui, "BIOS 版本", &clean_field(&inv.bios_version), TEXT);
+                for radio in ordered {
+                    let is_wifi = radio.kind == "wifi";
+                    let kind_label = if is_wifi { "WiFi" } else { "蓝牙" };
+                    let (state_txt, state_col) = if radio.on {
+                        ("开", GOOD)
+                    } else {
+                        ("关", MUTED)
+                    };
+                    sub_card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            dot(ui, if radio.on { GOOD } else { MUTED }, 8.0);
+                            ui.label(
+                                egui::RichText::new(kind_label)
+                                    .size(13.5)
+                                    .strong()
+                                    .color(TEXT),
+                            );
+                            ui.label(
+                                egui::RichText::new(&radio.name)
+                                    .size(11.5)
+                                    .color(MUTED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(state_txt)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(state_col),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let btn_txt = if radio.on {
+                                format!("关闭 {kind_label}")
+                            } else {
+                                format!("开启 {kind_label}")
+                            };
+                            let (fill, stroke, text_col) = if radio.on {
+                                (
+                                    egui::Color32::from_rgb(48, 36, 22),
+                                    WARN,
+                                    WARN,
+                                )
+                            } else {
+                                (ACCENT, ACCENT, INK)
+                            };
+                            let btn = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new(btn_txt)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(text_col),
+                                )
+                                .fill(fill)
+                                .stroke(egui::Stroke::new(1.0_f32, stroke))
+                                .corner_radius(8)
+                                .min_size(egui::vec2(0.0, 30.0)),
+                            );
+                            if btn.clicked() && !pending {
+                                if is_wifi {
+                                    let _ = tx.send(Command::SetWifi(!radio.on));
+                                } else {
+                                    let _ = tx.send(Command::SetBluetooth(!radio.on));
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new(if radio.on {
+                                    "点击关闭无线电"
+                                } else {
+                                    "点击开启无线电"
+                                })
+                                .size(11.0)
+                                .color(MUTED),
+                            );
+                        });
+                    });
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("关闭 WiFi 会断开无线网络，可在 2 秒后重新开启")
+                    .size(11.5)
+                    .color(MUTED),
+            );
+        });
+        ui.add_space(10.0);
+
+        card(ui, |ui| {
+            card_header(ui, "网络设置入口", Some("IP / DNS / 代理 / 高级配置"), ACCENT);
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if primary_button(ui, "打开 Wi-Fi 设置").clicked() {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg("ms-settings:network-wifi")
+                        .spawn();
+                }
+                if ui.button("打开网络状态").clicked() {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg("ms-settings:network-status")
+                        .spawn();
+                }
+                if ui.button("适配器设置 (ncpa.cpl)").clicked() {
+                    let _ = std::process::Command::new("control.exe")
+                        .arg("ncpa.cpl")
+                        .spawn();
+                }
+            });
+            ui.label(
+                egui::RichText::new("静态 IP、网关、DNS、代理与高级网卡属性可在 Windows 设置/适配器属性中修改；本页负责展示全部有线/无线网卡信息、无线电开关与网卡启停。")
+                    .size(11.5)
+                    .color(MUTED),
+            );
         });
         ui.add_space(10.0);
 
@@ -4432,6 +4442,37 @@ impl App {
                     .size(11.5)
                     .color(MUTED),
             );
+        });
+        ui.add_space(10.0);
+
+    }
+
+    fn page_hardware(
+        ui: &mut egui::Ui,
+        s: &EcSnapshot,
+        pending: bool,
+        tx: &Sender<Command>,
+        shared: &Shared,
+    ) {
+        let inv = &s.inventory;
+        card(ui, |ui| {
+            card_header(ui, "平台", None, ACCENT);
+            ui.add_space(6.0);
+            kv_row(ui, "处理器", &clean_field(&inv.cpu_name), TEXT);
+            let ct = match (inv.cpu_cores, inv.cpu_threads) {
+                (c, t) if c > 0 || t > 0 => format!("{c} 核 / {t} 线程"),
+                _ => "—".into(),
+            };
+            kv_row(ui, "核心 / 线程", &ct, TEXT);
+            let mhz = if inv.cpu_max_mhz > 0 {
+                format!("{} MHz", inv.cpu_max_mhz)
+            } else {
+                "—".into()
+            };
+            kv_row(ui, "最高频率", &mhz, TEXT);
+            kv_row(ui, "主板厂商", &clean_field(&inv.board_manufacturer), TEXT);
+            kv_row(ui, "主板型号", &clean_field(&inv.board_product), TEXT);
+            kv_row(ui, "BIOS 版本", &clean_field(&inv.bios_version), TEXT);
         });
         ui.add_space(10.0);
 
@@ -6025,6 +6066,7 @@ impl eframe::App for App {
                         Page::Keyboard => self.page_keyboard(ui, &snapshot, pending, &tx),
                         Page::Display => self.page_display(ui, &snapshot, pending, &tx, &view),
                         Page::Audio => self.page_audio(ui, pending, &tx, &view),
+                        Page::Network => Self::page_network(ui, &snapshot, pending, &tx, &view),
                         Page::Hardware => {
                             Self::page_hardware(ui, &snapshot, pending, &tx, &view)
                         }
