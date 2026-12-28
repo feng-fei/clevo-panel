@@ -27,6 +27,7 @@ Standalone Windows hardware control center for Clevo laptops (tested on Terrans 
 - **网络** — all wired/wireless adapters in one page: status, link speed, MAC, IPv4/IPv6, gateway, DNS, DHCP, traffic, Wi-Fi SSID/signal, WiFi/Bluetooth radio switches, Bluetooth paired-device list (connected/paired), adapter enable/disable, and shortcuts to Windows Wi-Fi/adapter/network/Bluetooth settings.
 - **硬件与 I2C** — CPU/board/BIOS/GPU/RAM module inventory, display identification, SMBus/I2C controller and touchpad topology, Clevo firmware capability (read-only), EC register table and fan curve table.
 - **诊断** — EC/PawnIO/WMI status, CPU/GPU tuning status, radio/display status, persistence location and copyable diagnostic report.
+- **指纹 / Windows Hello** — read-only Synaptics WBDI fingerprint sensor status (device/driver/WinBio sensor/WbioSrvc/enrollment/ESS notes) with buttons to open sign-in options and start the biometric service if stopped.
 
 ## Requirements
 

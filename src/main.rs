@@ -5,6 +5,7 @@ mod audio;
 mod bluetooth;
 mod ec;
 mod extra;
+mod fingerprint;
 mod hotkeys;
 mod net;
 mod overclock;
@@ -139,6 +140,8 @@ enum Command {
     BrightnessAcDc { ac: u8, dc: u8 },
     ChargeLimit { enabled: bool, start: u8, stop: u8 },
     TouchpadSetting { key: String, value: i32 },
+    RefreshFingerprint,
+    StartBiometricService,
     CpuPowerLimits { pl1: u32, pl2: u32 },
     CpuPowerLimitsReset,
     CpuVoltage(i32),
@@ -195,6 +198,8 @@ impl Command {
                 stop,
             } => ec::set_charge_limit(enabled, start, stop),
             Self::TouchpadSetting { key, value } => touchpad::set_setting(&key, value),
+            Self::RefreshFingerprint => Ok(()),
+            Self::StartBiometricService => fingerprint::start_service(),
             Self::CpuPowerLimits { pl1, pl2 } => xtu::set_power_limits(pl1, pl2),
             Self::CpuPowerLimitsReset => xtu::reset_power_limits(),
             Self::CpuVoltage(mv) => xtu::set_voltage_offset_mv(mv),
@@ -235,6 +240,7 @@ struct Shared {
     net: Vec<net::NetAdapter>,
     bluetooth: Vec<bluetooth::BluetoothDevice>,
     touchpad: touchpad::TouchpadInfo,
+    fingerprint: fingerprint::FingerprintInfo,
     sb: sbconnect::SbConnectInfo,
 }
 
@@ -348,12 +354,14 @@ impl App {
                 let bluetooth_devices = bluetooth::devices();
                 let sb_info = sbconnect::probe();
                 let touchpad_info = touchpad::probe();
+                let fingerprint_info = fingerprint::probe();
                 {
                     let mut s = lock_shared(&worker_shared);
                     s.audio = audio_info;
                     s.net = net_adapters;
                     s.bluetooth = bluetooth_devices;
                     s.touchpad = touchpad_info;
+                    s.fingerprint = fingerprint_info;
                     s.sb = sb_info;
                 }
                 loop {
@@ -365,6 +373,7 @@ impl App {
                         refresh_net,
                         refresh_sb,
                         refresh_touchpad,
+                        refresh_fingerprint,
                     ) = match rx.recv_timeout(Duration::from_secs(2)) {
                         Ok(command) => {
                             {
@@ -396,6 +405,10 @@ impl App {
                                     | Command::SbLaunch
                             );
                             let refresh_touchpad = matches!(&command, Command::TouchpadSetting { .. });
+                            let refresh_fingerprint = matches!(
+                                &command,
+                                Command::RefreshFingerprint | Command::StartBiometricService
+                            );
                             let result = command.apply();
                             std::thread::sleep(Duration::from_millis(180));
                             (
@@ -406,10 +419,11 @@ impl App {
                                 refresh_net,
                                 refresh_sb,
                                 refresh_touchpad,
+                                refresh_fingerprint,
                             )
                         }
                         Err(RecvTimeoutError::Timeout) => {
-                            (None, false, false, false, false, false, false)
+                            (None, false, false, false, false, false, false, false)
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
@@ -453,6 +467,11 @@ impl App {
                     } else {
                         None
                     };
+                    let refreshed_fingerprint = if refresh_fingerprint {
+                        Some(fingerprint::probe())
+                    } else {
+                        None
+                    };
                     let xtu_info = xtu::refresh();
                     {
                         let mut s = lock_shared(&worker_shared);
@@ -481,6 +500,9 @@ impl App {
                         }
                         if let Some(tp) = refreshed_touchpad {
                             s.touchpad = tp;
+                        }
+                        if let Some(f) = refreshed_fingerprint {
+                            s.fingerprint = f;
                         }
                         if let Some(result) = applied {
                             s.pending = false;
@@ -5329,6 +5351,63 @@ impl App {
         });
         ui.add_space(10.0);
 
+        let fp = &shared.fingerprint;
+        card(ui, |ui| {
+            card_header(ui, "指纹 / Windows Hello", Some("Synaptics WBDI · WinBio"), ACCENT);
+            ui.add_space(4.0);
+            let present = fp.device_present;
+            kv_row(
+                ui,
+                "指纹设备",
+                if present { fp.device_name.as_deref().unwrap_or("已检测到") } else { "未检测到" },
+                if present { GOOD } else { WARN },
+            );
+            let drv = match (fp.driver_version.as_deref(), fp.driver_date.as_deref()) {
+                (Some(v), Some(d)) => format!("{v} · {d}"),
+                (Some(v), None) => v.to_string(),
+                _ => "—".into(),
+            };
+            kv_row(ui, "驱动版本", &drv, TEXT);
+            kv_row(
+                ui,
+                "生物识别服务 (WbioSrvc)",
+                if fp.service_running { "运行中" } else { "已停止" },
+                if fp.service_running { GOOD } else { WARN },
+            );
+            let ready = match fp.sensor_ready {
+                Some(true) => ("就绪", GOOD),
+                Some(false) => ("未枚举到传感器", WARN),
+                None => ("—", MUTED),
+            };
+            kv_row(ui, "传感器状态", ready.0, ready.1);
+            let enrolled = match fp.enrolled {
+                Some(true) => ("已录入指纹", GOOD),
+                Some(false) => ("未录入指纹", WARN),
+                None => ("—", MUTED),
+            };
+            kv_row(ui, "当前用户指纹", enrolled.0, enrolled.1);
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if primary_button(ui, "打开登录选项（录入指纹）").clicked() {
+                    let _ = fingerprint::open_sign_in_options();
+                }
+                if ui.button("刷新状态").clicked() && !pending {
+                    let _ = self.tx.send(Command::RefreshFingerprint);
+                }
+                if !fp.service_running
+                    && ui.button("启动生物识别服务").clicked()
+                    && !pending
+                {
+                    let _ = self.tx.send(Command::StartBiometricService);
+                }
+            });
+            ui.add_space(4.0);
+            for note in &fp.notes {
+                ui.label(egui::RichText::new(format!("· {note}")).size(11.5).color(MUTED));
+            }
+        });
+        ui.add_space(10.0);
+
         card(ui, |ui| {
             card_header(ui, "诊断与支持", None, GOOD);
             ui.add_space(4.0);
@@ -5768,6 +5847,33 @@ fn build_report(s: &EcSnapshot, elevated: bool, pending: bool, shared: &Shared) 
             }
         );
     }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[蓝牙设备]");
+    if shared.bluetooth.is_empty() {
+        let _ = writeln!(out, "未读取到已配对蓝牙设备");
+    }
+    for d in &shared.bluetooth {
+        let _ = writeln!(out, "蓝牙: {} | 地址 {} | {}", d.name, d.address, if d.connected { "已连接" } else { "已配对" });
+    }
+    let tp = &shared.touchpad;
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[触控板 Precision Touchpad]");
+    let _ = writeln!(out, "可用: {} | 设备: {}", if tp.available { "是" } else { "否" }, clean_field(&tp.device_name));
+    let _ = writeln!(out, "驱动: {} {} / {}", clean_field(&tp.driver_provider), clean_field(&tp.driver_version), clean_field(&tp.driver_date));
+    let _ = writeln!(out, "PTP: 支持={} 启用={:?} | HID Usage=0x{:02X}/0x{:02X} | 最大 {} 指", if tp.ptp_supported { "是" } else { "否" }, tp.ptp_enabled, tp.hid_usage_page.unwrap_or(0), tp.hid_usage.unwrap_or(0), tp.max_contacts.unwrap_or(0));
+    if let Some(fw) = tp.firmware_version { let _ = writeln!(out, "固件: {fw}"); }
+    if let Some(sn) = tp.serial_number.as_deref() { let _ = writeln!(out, "序列号: {sn}"); }
+    for st in &tp.ptp_settings {
+        let _ = writeln!(out, "PTP 设置: {} = {} ({})", st.key, st.value, if st.writable { "可写" } else { "只读" });
+    }
+    let fp = &shared.fingerprint;
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[指纹 / Windows Hello]");
+    let _ = writeln!(out, "设备: {}", if fp.device_present { fp.device_name.as_deref().unwrap_or("已检测到") } else { "未检测到" });
+    let _ = writeln!(out, "驱动: {} / {}", fp.driver_version.as_deref().unwrap_or("-"), fp.driver_date.as_deref().unwrap_or("-"));
+    let _ = writeln!(out, "WbioSrvc: {}", if fp.service_running { "运行中" } else { "已停止" });
+    let _ = writeln!(out, "传感器就绪: {:?} / 已录入: {:?}", fp.sensor_ready, fp.enrolled);
+    for n in &fp.notes { let _ = writeln!(out, "  · {n}"); }
     let _ = writeln!(out);
     let _ = writeln!(out, "[硬件摘要]");
     let _ = writeln!(out, "处理器: {}", clean_field(&s.inventory.cpu_name));
