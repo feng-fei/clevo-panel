@@ -5052,7 +5052,9 @@ impl eframe::App for App {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+                    let page_width = ui.available_width();
+                    ui.set_min_width(page_width);
+                    ui.set_max_width(page_width);
                     if !snapshot.available {
                         egui::Frame::group(ui.style())
                             .fill(egui::Color32::from_rgb(48, 36, 22))
