@@ -36,7 +36,7 @@ impl EcFanMode {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EcSnapshot {
     pub available: bool,
     pub cpu_temp_c: Option<u8>,
@@ -56,4 +56,13 @@ pub struct EcSnapshot {
     pub battery_voltage_mv: Option<u16>,
     pub ac_online: Option<bool>,
     pub battery_charging: Option<bool>,
+    pub cpu_freq_mhz: Option<f32>,
+    pub cpu_power_w: Option<f32>,
+    pub cpu_voltage_v: Option<f32>,
+    pub gpu_temp_c: Option<u32>,
+    pub gpu_freq_mhz: Option<u32>,
+    pub gpu_mem_freq_mhz: Option<u32>,
+    pub gpu_power_w: Option<f32>,
+    pub gpu_util_pct: Option<u32>,
+    pub gpu_voltage_v: Option<f32>,
 }

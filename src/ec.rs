@@ -7,11 +7,12 @@
 
 use crate::types::{EcFanMode, EcPowerMode, EcSnapshot};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use std::sync::{Mutex, PoisonError};
+use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::{w, BSTR, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HMODULE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -23,6 +24,11 @@ use windows::Win32::System::Com::{
     RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Performance::{
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
+    PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
+};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::System::Wmi::{
@@ -32,6 +38,7 @@ use windows::Win32::System::Wmi::{
 const LOAD: u32 = (41394 << 16) | (0x821 << 2);
 const EXECUTE: u32 = (41394 << 16) | (0x841 << 2);
 const MODULE: &[u8] = include_bytes!("../modules/LpcACPIEC.bin");
+const MSR_MODULE: &[u8] = include_bytes!("../modules/IntelMSR.bin");
 
 const EC_DATA: u64 = 0x62;
 const EC_SC: u64 = 0x66;
@@ -434,6 +441,229 @@ fn fan_mode_from_ec(byte: u8) -> Option<EcFanMode> {
     }
 }
 
+struct Msr {
+    device: HANDLE,
+}
+
+impl Drop for Msr {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.device);
+        }
+    }
+}
+
+impl Msr {
+    fn open() -> Option<Self> {
+        let device = unsafe {
+            CreateFileW(
+                w!(r"\\?\GLOBALROOT\Device\PawnIO"),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .ok()?;
+        let mut returned = 0u32;
+        if unsafe {
+            DeviceIoControl(
+                device,
+                LOAD,
+                Some(MSR_MODULE.as_ptr().cast()),
+                MSR_MODULE.len() as u32,
+                None,
+                0,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .is_err()
+        {
+            unsafe {
+                let _ = CloseHandle(device);
+            }
+            return None;
+        }
+        Some(Self { device })
+    }
+
+    fn read(&self, register: u32) -> Option<u64> {
+        let mut request = [0u64; 8];
+        let name = unsafe { std::slice::from_raw_parts_mut(request.as_mut_ptr().cast::<u8>(), 32) };
+        name[..14].copy_from_slice(b"ioctl_read_msr");
+        request[4] = register as u64;
+        let mut output = [0u64; 1];
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                self.device,
+                EXECUTE,
+                Some(request.as_ptr().cast()),
+                40,
+                Some(output.as_mut_ptr().cast()),
+                8,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .is_ok();
+        (ok && returned == 8).then_some(output[0])
+    }
+}
+
+static CPU_ENERGY: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+static PDH_QUERY: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+fn cpu_model() -> Option<u32> {
+    let info = unsafe { std::arch::x86_64::__cpuid(1) };
+    let family = ((info.eax >> 8) & 0xF) + ((info.eax >> 20) & 0xFF);
+    if family != 6 {
+        return None;
+    }
+    Some(((info.eax >> 4) & 0xF) | (((info.eax >> 16) & 0xF) << 4))
+}
+
+fn cpu_frequency_mhz() -> Option<f32> {
+    let mut guard = PDH_QUERY.lock().ok()?;
+    if guard.is_none() {
+        let mut query = PDH_HQUERY::default();
+        if unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) } != 0 {
+            return None;
+        }
+        let mut counter = PDH_HCOUNTER::default();
+        let path = w!("\\Processor Information(_Total)\\% Processor Performance");
+        if unsafe { PdhAddEnglishCounterW(query, path, 0, &mut counter) } != 0 {
+            unsafe {
+                let _ = PdhCloseQuery(query);
+            }
+            return None;
+        }
+        let _ = unsafe { PdhCollectQueryData(query) };
+        *guard = Some((query.0 as usize, counter.0 as usize));
+        return None;
+    }
+    let &(q, c) = guard.as_ref()?;
+    let query = PDH_HQUERY(q as *mut c_void);
+    let counter = PDH_HCOUNTER(c as *mut c_void);
+    if unsafe { PdhCollectQueryData(query) } != 0 {
+        return None;
+    }
+    let mut value = PDH_FMT_COUNTERVALUE::default();
+    if unsafe { PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value) } != 0
+        || value.CStatus != 0
+    {
+        return None;
+    }
+    let pct = unsafe { value.Anonymous.doubleValue } as f32;
+    let mhz = 2208.0 * pct / 100.0;
+    (100.0..6000.0).contains(&mhz).then_some(mhz)
+}
+
+fn cpu_msr_telemetry() -> (Option<f32>, Option<f32>) {
+    let Some(msr) = Msr::open() else {
+        return (None, None);
+    };
+    let voltage = msr.read(0x198).and_then(|status| {
+        let model = cpu_model()?;
+        if !matches!(
+            model,
+            0x3c | 0x3f | 0x45 | 0x46 | 0x3d | 0x47 | 0x4f | 0x56 | 0x4e | 0x5e | 0x8e | 0x9e
+                | 0x66 | 0x7d | 0x7e | 0x8c | 0x8d | 0xa5 | 0xa6 | 0xa7 | 0x97 | 0x9a
+        ) {
+            return None;
+        }
+        let vid = ((status >> 32) & 0xFFFF) as f64 / 8192.0;
+        (0.1..=2.0).contains(&vid).then_some(vid as f32)
+    });
+    let power = (|| {
+        let unit = msr.read(0x606)?;
+        let energy_exp = ((unit >> 8) & 0x1F) as i32;
+        let energy_unit = 2f64.powi(-energy_exp);
+        let raw = (msr.read(0x611)? & 0xFFFF_FFFF) as u32;
+        let now = Instant::now();
+        let mut state = CPU_ENERGY.lock().ok()?;
+        let watts = (*state)
+            .and_then(|(previous, at)| {
+                let seconds = now.duration_since(at).as_secs_f64();
+                (seconds > 0.2 && seconds < 65.0).then(|| {
+                    let delta = raw.wrapping_sub(previous) as f64;
+                    delta * energy_unit / seconds
+                })
+            })
+            .filter(|w| (0.0..2000.0).contains(w))
+            .map(|w| w as f32);
+        *state = Some((raw, now));
+        watts
+    })();
+    (power, voltage)
+}
+
+#[repr(C)]
+struct NvmlUtilization {
+    gpu: u32,
+    memory: u32,
+}
+
+struct NvmlApi {
+    get_handle: unsafe extern "system" fn(u32, *mut *mut c_void) -> i32,
+    get_temp: unsafe extern "system" fn(*mut c_void, i32, *mut u32) -> i32,
+    get_clock: unsafe extern "system" fn(*mut c_void, i32, *mut u32) -> i32,
+    get_power: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32,
+    get_util: unsafe extern "system" fn(*mut c_void, *mut NvmlUtilization) -> i32,
+}
+
+unsafe fn nvml_symbol<T: Copy>(library: HMODULE, name: windows::core::PCSTR) -> Option<T> {
+    let symbol = GetProcAddress(library, name)?;
+    Some(std::mem::transmute_copy(&symbol))
+}
+
+fn nvml_api() -> Option<&'static NvmlApi> {
+    static API: OnceLock<Option<NvmlApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let library = LoadLibraryW(w!("nvml.dll")).ok()?;
+        let init: unsafe extern "system" fn() -> i32 =
+            nvml_symbol(library, windows::core::s!("nvmlInit_v2"))?;
+        if init() != 0 {
+            return None;
+        }
+        Some(NvmlApi {
+            get_handle: nvml_symbol(library, windows::core::s!("nvmlDeviceGetHandleByIndex_v2"))?,
+            get_temp: nvml_symbol(library, windows::core::s!("nvmlDeviceGetTemperature"))?,
+            get_clock: nvml_symbol(library, windows::core::s!("nvmlDeviceGetClockInfo"))?,
+            get_power: nvml_symbol(library, windows::core::s!("nvmlDeviceGetPowerUsage"))?,
+            get_util: nvml_symbol(library, windows::core::s!("nvmlDeviceGetUtilizationRates"))?,
+        })
+    })
+    .as_ref()
+}
+
+fn gpu_status() -> (Option<u32>, Option<u32>, Option<u32>, Option<f32>, Option<u32>, Option<f32>) {
+    let Some(api) = nvml_api() else {
+        return (None, None, None, None, None, None);
+    };
+    unsafe {
+        let mut device: *mut c_void = std::ptr::null_mut();
+        if (api.get_handle)(0, &mut device) != 0 || device.is_null() {
+            return (None, None, None, None, None, None);
+        }
+        let mut temp = 0u32;
+        let temp = ((api.get_temp)(device, 0, &mut temp) == 0).then_some(temp);
+        let mut freq = 0u32;
+        let freq = ((api.get_clock)(device, 0, &mut freq) == 0).then_some(freq);
+        let mut mem_freq = 0u32;
+        let mem_freq = ((api.get_clock)(device, 2, &mut mem_freq) == 0).then_some(mem_freq);
+        let mut milliwatts = 0u32;
+        let power = ((api.get_power)(device, &mut milliwatts) == 0)
+            .then_some(milliwatts as f32 / 1000.0);
+        let mut utilization = NvmlUtilization { gpu: 0, memory: 0 };
+        let util = ((api.get_util)(device, &mut utilization) == 0).then_some(utilization.gpu);
+        (temp, freq, mem_freq, power, util, None)
+    }
+}
+
 fn read_ec_snapshot(ec: &Ec) -> Result<EcSnapshot, ()> {
     let cpu_temp = ec.read_byte(0x07).ok();
     let secondary_temp = ec.read_byte(0xFC).ok();
@@ -482,6 +712,15 @@ fn read_ec_snapshot(ec: &Ec) -> Result<EcSnapshot, ()> {
         battery_voltage_mv,
         ac_online: None,
         battery_charging: None,
+        cpu_freq_mhz: None,
+        cpu_power_w: None,
+        cpu_voltage_v: None,
+        gpu_temp_c: None,
+        gpu_freq_mhz: None,
+        gpu_mem_freq_mhz: None,
+        gpu_power_w: None,
+        gpu_util_pct: None,
+        gpu_voltage_v: None,
     })
 }
 
@@ -510,6 +749,18 @@ pub fn snapshot() -> EcSnapshot {
         }
         snapshot.fan_offset_percent = last.fan_offset_percent;
     }
+    snapshot.cpu_freq_mhz = cpu_frequency_mhz();
+    let (cpu_power_w, cpu_voltage_v) = cpu_msr_telemetry();
+    snapshot.cpu_power_w = cpu_power_w;
+    snapshot.cpu_voltage_v = cpu_voltage_v;
+    let (gpu_temp_c, gpu_freq_mhz, gpu_mem_freq_mhz, gpu_power_w, gpu_util_pct, gpu_voltage_v) =
+        gpu_status();
+    snapshot.gpu_temp_c = gpu_temp_c;
+    snapshot.gpu_freq_mhz = gpu_freq_mhz;
+    snapshot.gpu_mem_freq_mhz = gpu_mem_freq_mhz;
+    snapshot.gpu_power_w = gpu_power_w;
+    snapshot.gpu_util_pct = gpu_util_pct;
+    snapshot.gpu_voltage_v = gpu_voltage_v;
     snapshot
 }
 

@@ -276,6 +276,61 @@ impl eframe::App for App {
 
             card(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("CPU / GPU 实时").size(13.0).color(MUTED));
+                ui.add_space(6.0);
+                let fmt_opt = |v: Option<f32>, digits: usize, unit: &str| match v {
+                    Some(v) => format!("{v:.digits$}{unit}"),
+                    None => "—".into(),
+                };
+                let fmt_u32 = |v: Option<u32>, unit: &str| match v {
+                    Some(v) => format!("{v}{unit}"),
+                    None => "—".into(),
+                };
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_min_width(210.0);
+                        ui.label(egui::RichText::new("CPU").strong().color(ACCENT));
+                        ui.label(format!(
+                            "频率  {}",
+                            fmt_opt(snapshot.cpu_freq_mhz, 0, " MHz")
+                        ));
+                        ui.label(format!(
+                            "功率  {}",
+                            fmt_opt(snapshot.cpu_power_w, 1, " W")
+                        ));
+                        ui.label(format!(
+                            "电压  {}",
+                            fmt_opt(snapshot.cpu_voltage_v, 2, " V")
+                        ));
+                    });
+                    ui.add_space(20.0);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("GPU").strong().color(ACCENT));
+                        let gpu_freq = match (snapshot.gpu_freq_mhz, snapshot.gpu_mem_freq_mhz) {
+                            (Some(core), Some(mem)) => format!("{core} MHz / 显存 {mem} MHz"),
+                            _ => "—".into(),
+                        };
+                        ui.label(format!("频率  {gpu_freq}"));
+                        ui.label(format!(
+                            "功率  {}",
+                            fmt_opt(snapshot.gpu_power_w, 1, " W")
+                        ));
+                        ui.label(format!(
+                            "温度  {} · 占用 {}",
+                            fmt_u32(snapshot.gpu_temp_c, " °C"),
+                            fmt_u32(snapshot.gpu_util_pct, "%")
+                        ));
+                        ui.label(format!(
+                            "电压  {}",
+                            fmt_opt(snapshot.gpu_voltage_v, 2, " V")
+                        ));
+                    });
+                });
+            });
+            ui.add_space(gap);
+
+            card(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let mut parts: Vec<String> = Vec::new();
                     if let Some(model) = &snapshot.battery_model {
@@ -485,8 +540,8 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 760.0])
-            .with_min_inner_size([500.0, 680.0])
+            .with_inner_size([600.0, 960.0])
+            .with_min_inner_size([540.0, 780.0])
             .with_title("Clevo EC Panel"),
         ..Default::default()
     };
