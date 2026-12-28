@@ -5,12 +5,13 @@
 //! path the original HotkeyService uses. Only fixed, validated requests are
 //! exposed: no arbitrary EC address or module can be selected over IPC.
 
-use crate::types::{EcFanMode, EcPowerMode, EcSnapshot};
+use crate::types::{EcFanMode, EcPowerMode, EcSnapshot, FanCurve, FanPoint, FanTable};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
-use windows::core::{w, BSTR, PCWSTR};
+use windows::core::{w, BSTR, IUnknown, Interface, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HMODULE,
 };
@@ -19,11 +20,23 @@ use windows::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CoSetProxyBlanket,
+    CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CoSetProxyBlanket, IDispatch,
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
     RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Ole::{
+    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetLBound,
+    SafeArrayGetUBound, SafeArrayUnaccessData,
+};
+use windows::Win32::System::Registry::{
+    RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD,
+    RRF_RT_REG_SZ,
+};
+use windows::Win32::System::Variant::{
+    VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VARENUM, VT_ARRAY, VT_DISPATCH, VT_UI1,
+    VT_UNKNOWN,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
@@ -61,6 +74,8 @@ static LAST: Mutex<LastApplied> = Mutex::new(LastApplied {
     fan_mode: None,
     fan_offset_percent: None,
 });
+static KB_SLEEP_SECS: Mutex<u32> = Mutex::new(0);
+static SAVED_CURVE: Mutex<Option<(FanCurve, FanCurve)>> = Mutex::new(None);
 
 fn last_applied() -> LastApplied {
     *LAST.lock().unwrap_or_else(PoisonError::into_inner)
@@ -71,7 +86,33 @@ fn state_file() -> Option<std::path::PathBuf> {
         .map(|p| std::path::PathBuf::from(p).join("ClevoPanel").join("state.txt"))
 }
 
-fn persist_last() {
+fn encode_curve(curve: &FanCurve) -> String {
+    let mut parts = Vec::new();
+    for point in curve.points {
+        parts.push(point.temp.to_string());
+        parts.push(point.duty.to_string());
+    }
+    parts.join(",")
+}
+
+fn decode_curve(text: &str) -> Option<FanCurve> {
+    let nums: Vec<u8> = text
+        .split(',')
+        .map(|s| s.trim().parse::<u8>())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    if nums.len() != 8 {
+        return None;
+    }
+    Some(FanCurve {
+        points: std::array::from_fn(|i| FanPoint {
+            temp: nums[i * 2],
+            duty: nums[i * 2 + 1],
+        }),
+    })
+}
+
+fn persist_state() {
     let Some(path) = state_file() else { return };
     let last = last_applied();
     if let Some(parent) = path.parent() {
@@ -80,40 +121,61 @@ fn persist_last() {
     let power = last.power_mode.map(|m| m.code()).unwrap_or(255);
     let fan = last.fan_mode.map(|m| m.code()).unwrap_or(255);
     let offset = last.fan_offset_percent.unwrap_or(255);
-    let text = format!("power={power}\nfan={fan}\noffset={offset}\n");
+    let kb_sleep = *KB_SLEEP_SECS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut text = format!("power={power}\nfan={fan}\noffset={offset}\nkb_sleep={kb_sleep}\n");
+    if let Some((cpu, gpu)) = *SAVED_CURVE.lock().unwrap_or_else(PoisonError::into_inner) {
+        text.push_str(&format!("fan_cpu={}\n", encode_curve(&cpu)));
+        text.push_str(&format!("fan_gpu={}\n", encode_curve(&gpu)));
+    }
     let _ = std::fs::write(path, text);
 }
 
 pub fn restore_last() {
     let Some(path) = state_file() else { return };
-    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
     let mut last = LastApplied::default();
+    let mut kb_sleep = 0u32;
+    let mut cpu_curve: Option<FanCurve> = None;
+    let mut gpu_curve: Option<FanCurve> = None;
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
-        let Ok(n) = v.trim().parse::<u8>() else { continue };
-        match k.trim() {
-            "power" => {
-                last.power_mode = match n {
-                    0 => Some(EcPowerMode::Quiet),
-                    1 => Some(EcPowerMode::PowerSaving),
-                    2 => Some(EcPowerMode::Performance),
-                    3 => Some(EcPowerMode::Entertainment),
-                    _ => None,
-                };
+        let key = k.trim();
+        let value = v.trim();
+        match key {
+            "fan_cpu" => cpu_curve = decode_curve(value),
+            "fan_gpu" => gpu_curve = decode_curve(value),
+            "kb_sleep" => kb_sleep = value.parse::<u32>().unwrap_or(0),
+            _ => {
+                let Ok(n) = value.parse::<u8>() else { continue };
+                match key {
+                    "power" => {
+                        last.power_mode = match n {
+                            0 => Some(EcPowerMode::Quiet),
+                            1 => Some(EcPowerMode::PowerSaving),
+                            2 => Some(EcPowerMode::Performance),
+                            3 => Some(EcPowerMode::Entertainment),
+                            _ => None,
+                        };
+                    }
+                    "fan" => {
+                        last.fan_mode = match n {
+                            0 => Some(EcFanMode::Auto),
+                            1 => Some(EcFanMode::Max),
+                            3 => Some(EcFanMode::Silent),
+                            5 => Some(EcFanMode::MaxQ),
+                            6 => Some(EcFanMode::Custom),
+                            _ => None,
+                        };
+                    }
+                    "offset" if n <= 100 => last.fan_offset_percent = Some(n),
+                    _ => {}
+                }
             }
-            "fan" => {
-                last.fan_mode = match n {
-                    0 => Some(EcFanMode::Auto),
-                    1 => Some(EcFanMode::Max),
-                    3 | 5 => Some(EcFanMode::MaxQ),
-                    _ => None,
-                };
-            }
-            "offset" if n <= 100 => last.fan_offset_percent = Some(n),
-            _ => {}
         }
     }
     *LAST.lock().unwrap_or_else(PoisonError::into_inner) = last;
+    *KB_SLEEP_SECS.lock().unwrap_or_else(PoisonError::into_inner) = kb_sleep;
+    *SAVED_CURVE.lock().unwrap_or_else(PoisonError::into_inner) = cpu_curve.zip(gpu_curve);
 }
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {
@@ -299,6 +361,187 @@ impl Ec {
     }
 }
 
+const KB_KEY: &str = "Software\\ControlCenter2.0\\LED";
+const EC_KEY: &str = "Software\\ControlCenter2.0\\EC";
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn reg_read_dword(subkey: &str, name: &str) -> Option<u32> {
+    unsafe {
+        let sk = wide(subkey);
+        let nm = wide(name);
+        let mut value = 0u32;
+        let mut size = 4u32;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sk.as_ptr()),
+            PCWSTR(nm.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        );
+        (status.0 == 0).then_some(value)
+    }
+}
+
+fn reg_set_dword(subkey: &str, name: &str, value: u32) {
+    unsafe {
+        let sk = wide(subkey);
+        let nm = wide(name);
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sk.as_ptr()),
+            PCWSTR(nm.as_ptr()),
+            REG_DWORD.0,
+            Some((&value as *const u32).cast()),
+            4,
+        );
+    }
+}
+
+fn reg_read_sz(subkey: &str, name: &str) -> Option<String> {
+    unsafe {
+        let sk = wide(subkey);
+        let nm = wide(name);
+        let mut buf = [0u16; 128];
+        let mut size = (buf.len() * 2) as u32;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sk.as_ptr()),
+            PCWSTR(nm.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        );
+        if status.0 != 0 {
+            return None;
+        }
+        let chars = (size as usize / 2).saturating_sub(1).min(buf.len());
+        Some(String::from_utf16_lossy(&buf[..chars]))
+    }
+}
+
+fn reg_set_sz(subkey: &str, name: &str, value: &str) {
+    unsafe {
+        let sk = wide(subkey);
+        let nm = wide(name);
+        let data = wide(value);
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sk.as_ptr()),
+            PCWSTR(nm.as_ptr()),
+            REG_SZ.0,
+            Some(data.as_ptr().cast()),
+            (data.len() * 2) as u32,
+        );
+    }
+}
+
+fn parse_rgb_str(text: &str) -> Option<[u8; 3]> {
+    let mut parts = text.split('_');
+    let r = parts.next()?.trim().parse().ok()?;
+    let g = parts.next()?.trim().parse().ok()?;
+    let b = parts.next()?.trim().parse().ok()?;
+    Some([r, g, b])
+}
+
+fn format_rgb(color: [u8; 3]) -> String {
+    format!("{}_{}_{}", color[0], color[1], color[2])
+}
+
+fn read_kb_registry() -> (u8, u8, [u8; 3], [u8; 3], [u8; 3]) {
+    let status = reg_read_dword(KB_KEY, "KBStatus").unwrap_or(1);
+    let raw_level = reg_read_dword(KB_KEY, "KBbrightness").unwrap_or(4);
+    let level = if status == 0 { 0 } else { raw_level.min(4) as u8 };
+    let mode = reg_read_dword(KB_KEY, "KbMode").unwrap_or(1).min(255) as u8;
+    let left = reg_read_sz(KB_KEY, "KbLeft")
+        .and_then(|s| parse_rgb_str(&s))
+        .unwrap_or([0, 0, 255]);
+    let mid = reg_read_sz(KB_KEY, "KbMid")
+        .and_then(|s| parse_rgb_str(&s))
+        .unwrap_or([0, 0, 255]);
+    let right = reg_read_sz(KB_KEY, "KbRight")
+        .and_then(|s| parse_rgb_str(&s))
+        .unwrap_or([0, 0, 255]);
+    (level, mode, left, mid, right)
+}
+
+fn write_kb_registry(level: u8, mode: u8, left: [u8; 3], mid: [u8; 3], right: [u8; 3]) {
+    reg_set_dword(KB_KEY, "KBbrightness", level as u32);
+    reg_set_dword(KB_KEY, "KBStatus", if level == 0 { 0 } else { 1 });
+    reg_set_dword(KB_KEY, "KbMode", mode as u32);
+    reg_set_sz(KB_KEY, "KbLeft", &format_rgb(left));
+    reg_set_sz(KB_KEY, "KbMid", &format_rgb(mid));
+    reg_set_sz(KB_KEY, "KbRight", &format_rgb(right));
+}
+
+fn curve_from_raw(raw: &[u8]) -> FanCurve {
+    let mut points = [FanPoint::default(); 4];
+    for (i, point) in points.iter_mut().enumerate() {
+        *point = FanPoint {
+            temp: raw[i * 2],
+            duty: ((raw[i * 2 + 1] as f64) / 255.0 * 100.0).round() as u8,
+        };
+    }
+    FanCurve { points }
+}
+
+fn parse_fan_table(pkg: &[u8]) -> Option<FanTable> {
+    if pkg.len() < 40 {
+        return None;
+    }
+    let fan_count = pkg[12];
+    let cpu = curve_from_raw(&pkg[16..24]);
+    let gpu = if fan_count >= 2 {
+        curve_from_raw(&pkg[24..32])
+    } else {
+        cpu
+    };
+    Some(FanTable {
+        cpu,
+        gpu,
+        fan_count,
+    })
+}
+
+fn variant_to_u32(value: &VARIANT) -> Option<u32> {
+    i32::try_from(value)
+        .map(|v| v as u32)
+        .ok()
+        .or_else(|| u32::try_from(value).ok())
+        .or_else(|| i16::try_from(value).map(|v| v as u32).ok())
+        .or_else(|| u16::try_from(value).map(|v| v as u32).ok())
+        .or_else(|| i64::try_from(value).map(|v| v as u32).ok())
+        .or_else(|| u64::try_from(value).map(|v| v as u32).ok())
+}
+
+fn variant_to_wbem_object(value: &VARIANT) -> Result<IWbemClassObject, ()> {
+    unsafe {
+        let vt = value.vt();
+        if vt == VT_UNKNOWN {
+            let unknown = IUnknown::try_from(value).map_err(|_| ())?;
+            unknown.cast::<IWbemClassObject>().map_err(|_| ())
+        } else if vt == VT_DISPATCH {
+            let dispatch = IDispatch::try_from(value).map_err(|_| ())?;
+            dispatch.cast::<IWbemClassObject>().map_err(|_| ())
+        } else {
+            Err(())
+        }
+    }
+}
+
+fn wbem_u32(obj: &IWbemClassObject, name: &str) -> Option<u32> {
+    unsafe {
+        let mut value = VARIANT::default();
+        obj.Get(&BSTR::from(name), 0, &mut value, None, None).ok()?;
+        variant_to_u32(&value)
+    }
+}
+
 struct Wmi {
     services: IWbemServices,
     class: IWbemClassObject,
@@ -370,7 +613,7 @@ impl Wmi {
                     let params = sig.SpawnInstance(0).map_err(|_| ())?;
                     if let Some(value) = data {
                         params
-                            .Put(&BSTR::from("Data"), 0, &VARIANT::from(value as i32), 0)
+                            .Put(&BSTR::from("Data"), 0, &VARIANT::from(value), 0)
                             .map_err(|_| ())?;
                     }
                     Some(params)
@@ -397,14 +640,208 @@ impl Wmi {
             out_params
                 .Get(&BSTR::from(out_prop), 0, &mut value, None, None)
                 .map_err(|_| ())?;
-            Ok(i32::try_from(&value)
-                .map(|v| v as u32)
-                .ok()
-                .or_else(|| u32::try_from(&value).ok())
-                .or_else(|| i16::try_from(&value).map(|v| v as u32).ok())
-                .or_else(|| u16::try_from(&value).map(|v| v as u32).ok())
-                .or_else(|| i64::try_from(&value).map(|v| v as u32).ok())
-                .or_else(|| u64::try_from(&value).map(|v| v as u32).ok()))
+            Ok(variant_to_u32(&value))
+        }
+    }
+
+    fn invoke_variant(
+        &self,
+        method: &str,
+        in_params: Option<&IWbemClassObject>,
+    ) -> Result<Option<IWbemClassObject>, ()> {
+        unsafe {
+            let name = BSTR::from(method);
+            let path = BSTR::from(INSTANCE_PATH);
+            let mut out_params: Option<IWbemClassObject> = None;
+            self.services
+                .ExecMethod(
+                    &path,
+                    &name,
+                    WBEM_GENERIC_FLAG_TYPE(0),
+                    None,
+                    in_params,
+                    Some(&mut out_params),
+                    None,
+                )
+                .map_err(|_| ())?;
+            Ok(out_params)
+        }
+    }
+
+    fn invoke_bytes(
+        &self,
+        method: &str,
+        param_name: &str,
+        bytes: &[u8],
+        out_prop: &str,
+    ) -> Result<Option<u32>, ()> {
+        unsafe {
+            let name = BSTR::from(method);
+            let mut in_sig: Option<IWbemClassObject> = None;
+            let mut out_sig: Option<IWbemClassObject> = None;
+            self.class
+                .GetMethod(&name, 0, &mut in_sig, &mut out_sig)
+                .map_err(|_| ())?;
+            let sig = in_sig.ok_or(())?;
+            let params = sig.SpawnInstance(0).map_err(|_| ())?;
+            let psa = SafeArrayCreateVector(VT_UI1, 0, bytes.len() as u32);
+            if psa.is_null() {
+                return Err(());
+            }
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            if SafeArrayAccessData(psa, &mut ptr).is_err() {
+                let _ = SafeArrayDestroy(psa);
+                return Err(());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            let _ = SafeArrayUnaccessData(psa);
+            let array_variant = VARIANT {
+                Anonymous: VARIANT_0 {
+                    Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                        vt: VARENUM(VT_ARRAY.0 | VT_UI1.0),
+                        wReserved1: 0,
+                        wReserved2: 0,
+                        wReserved3: 0,
+                        Anonymous: VARIANT_0_0_0 { parray: psa },
+                    }),
+                },
+            };
+            params
+                .Put(&BSTR::from(param_name), 0, &array_variant, 0)
+                .map_err(|_| ())?;
+            let out = self.invoke_variant(method, Some(&params))?;
+            drop(array_variant);
+            let Some(out) = out else { return Ok(None); };
+            let mut value = VARIANT::default();
+            out.Get(&BSTR::from(out_prop), 0, &mut value, None, None)
+                .map_err(|_| ())?;
+            Ok(variant_to_u32(&value))
+        }
+    }
+
+    fn package_read(&self) -> Result<Vec<u8>, ()> {
+        unsafe {
+            let mut in_sig: Option<IWbemClassObject> = None;
+            let mut out_sig: Option<IWbemClassObject> = None;
+            self.class
+                .GetMethod(&BSTR::from("PackageReadEC"), 0, &mut in_sig, &mut out_sig)
+                .map_err(|_| ())?;
+            let in_params = match in_sig {
+                Some(sig) => Some(sig.SpawnInstance(0).map_err(|_| ())?),
+                None => None,
+            };
+            let out = self
+                .invoke_variant("PackageReadEC", in_params.as_ref())?
+                .ok_or(())?;
+            let mut data_var = VARIANT::default();
+            out.Get(&BSTR::from("Data"), 0, &mut data_var, None, None)
+                .map_err(|_| ())?;
+            let data_obj = variant_to_wbem_object(&data_var)?;
+            let mut bytes_var = VARIANT::default();
+            if data_obj
+                .Get(&BSTR::from("Bytes"), 0, &mut bytes_var, None, None)
+                .is_err()
+            {
+                bytes_var = VARIANT::default();
+                data_obj
+                    .Get(&BSTR::from("bytes"), 0, &mut bytes_var, None, None)
+                    .map_err(|_| ())?;
+            }
+            let inner: &VARIANT_0_0 = &*bytes_var.Anonymous.Anonymous;
+            let psa = inner.Anonymous.parray;
+            if psa.is_null() {
+                return Err(());
+            }
+            let lower = SafeArrayGetLBound(psa, 1).map_err(|_| ())?;
+            let upper = SafeArrayGetUBound(psa, 1).map_err(|_| ())?;
+            if upper < lower {
+                return Ok(Vec::new());
+            }
+            let len = (upper - lower + 1) as usize;
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            SafeArrayAccessData(psa, &mut ptr).map_err(|_| ())?;
+            let result = std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec();
+            let _ = SafeArrayUnaccessData(psa);
+            Ok(result)
+        }
+    }
+
+    fn package_write(&self, bytes: &[u8]) -> Result<(), ()> {
+        self.invoke_bytes("PackageWriteEC", "Bytes", bytes, "Data")
+            .map(|_| ())
+    }
+
+    fn query_first(&self, query: &str) -> Option<IWbemClassObject> {
+        unsafe {
+            let language = BSTR::from("WQL");
+            let text = BSTR::from(query);
+            let enumerator = self
+                .services
+                .ExecQuery(&language, &text, WBEM_GENERIC_FLAG_TYPE(0), None)
+                .ok()?;
+            let mut objects: [Option<IWbemClassObject>; 1] = [None];
+            let mut returned = 0u32;
+            let _ = enumerator.Next(5000, &mut objects, &mut returned);
+            if returned == 0 {
+                None
+            } else {
+                objects[0].take()
+            }
+        }
+    }
+
+    fn monitor_brightness(&self) -> Option<u8> {
+        let instance = self.query_first("SELECT CurrentBrightness FROM WmiMonitorBrightness")?;
+        wbem_u32(&instance, "CurrentBrightness").map(|v| v.min(100) as u8)
+    }
+
+    fn set_monitor_brightness(&self, level: u8) -> Result<(), ()> {
+        unsafe {
+            let instance =
+                self.query_first("SELECT * FROM WmiMonitorBrightnessMethods").ok_or(())?;
+            let mut path_var = VARIANT::default();
+            instance
+                .Get(&BSTR::from("__PATH"), 0, &mut path_var, None, None)
+                .map_err(|_| ())?;
+            let path = BSTR::try_from(&path_var).map_err(|_| ())?;
+            let mut class: Option<IWbemClassObject> = None;
+            self.services
+                .GetObject(
+                    &BSTR::from("WmiMonitorBrightnessMethods"),
+                    WBEM_GENERIC_FLAG_TYPE(0),
+                    None,
+                    Some(&mut class),
+                    None,
+                )
+                .map_err(|_| ())?;
+            let class = class.ok_or(())?;
+            let method = BSTR::from("WmiSetBrightness");
+            let mut in_sig: Option<IWbemClassObject> = None;
+            let mut out_sig: Option<IWbemClassObject> = None;
+            class
+                .GetMethod(&method, 0, &mut in_sig, &mut out_sig)
+                .map_err(|_| ())?;
+            let sig = in_sig.ok_or(())?;
+            let params = sig.SpawnInstance(0).map_err(|_| ())?;
+            params
+                .Put(&BSTR::from("Timeout"), 0, &VARIANT::from(0u32), 0)
+                .map_err(|_| ())?;
+            params
+                .Put(&BSTR::from("Brightness"), 0, &VARIANT::from(level), 0)
+                .map_err(|_| ())?;
+            let mut out_params: Option<IWbemClassObject> = None;
+            self.services
+                .ExecMethod(
+                    &path,
+                    &method,
+                    WBEM_GENERIC_FLAG_TYPE(0),
+                    None,
+                    Some(&params),
+                    Some(&mut out_params),
+                    None,
+                )
+                .map_err(|_| ())?;
+            Ok(())
         }
     }
 
@@ -436,7 +873,9 @@ fn fan_mode_from_ec(byte: u8) -> Option<EcFanMode> {
     match byte {
         0x03 => Some(EcFanMode::Auto),
         0x01 => Some(EcFanMode::Max),
+        0x0C => Some(EcFanMode::Silent),
         0x02 | 0x05 => Some(EcFanMode::MaxQ),
+        0x10 | 0x11 | 0x1D => Some(EcFanMode::Custom),
         _ => None,
     }
 }
@@ -721,6 +1160,19 @@ fn read_ec_snapshot(ec: &Ec) -> Result<EcSnapshot, ()> {
         gpu_power_w: None,
         gpu_util_pct: None,
         gpu_voltage_v: None,
+        fan_table: None,
+        fan_custom: None,
+        brightness_pct: None,
+        touchpad_on: None,
+        camera_on: None,
+        left_win_disabled: None,
+        wifi_on: None,
+        kb_level: None,
+        kb_mode: None,
+        kb_left: None,
+        kb_mid: None,
+        kb_right: None,
+        kb_sleep_secs: None,
     })
 }
 
@@ -736,11 +1188,44 @@ pub fn snapshot() -> EcSnapshot {
     let (ac, charging) = power_status();
     snapshot.ac_online = ac;
     snapshot.battery_charging = charging;
+
+    let (kb_level, kb_mode, kb_left, kb_mid, kb_right) = read_kb_registry();
+    snapshot.kb_level = Some(kb_level);
+    snapshot.kb_mode = Some(kb_mode);
+    snapshot.kb_left = Some(kb_left);
+    snapshot.kb_mid = Some(kb_mid);
+    snapshot.kb_right = Some(kb_right);
+    snapshot.kb_brightness = Some(kb_level as u32);
+    snapshot.kb_sleep_secs = Some(*KB_SLEEP_SECS.lock().unwrap_or_else(PoisonError::into_inner));
+    snapshot.left_win_disabled = reg_read_dword("Software\\ControlCenter2.0", "LeftWinKey")
+        .map(|v| v != 0);
+
     if snapshot.available {
         if let Ok(wmi) = Wmi::open() {
-            if let Ok(Some(level)) = wmi.invoke("GetWhiteLedKB", None, "Data") {
-                snapshot.kb_brightness = Some(level);
+            if let Ok(Some(v)) = wmi.invoke("GetTouchPadState", None, "Data") {
+                snapshot.touchpad_on = Some(v != 0);
             }
+            if let Ok(Some(v)) = wmi.invoke("GetPowerStateForCamera", None, "Data") {
+                snapshot.camera_on = Some(v != 0);
+            }
+            if let Ok(Some(v)) = wmi.invoke("GetRadioStateForWirless", None, "Data") {
+                snapshot.wifi_on = Some(v != 0);
+            }
+            if let Ok(pkg) = wmi.package_read() {
+                let table = parse_fan_table(&pkg);
+                snapshot.fan_table = table;
+                if let Some((cpu, gpu)) = *SAVED_CURVE
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                {
+                    snapshot.fan_custom = Some(FanTable {
+                        cpu,
+                        gpu,
+                        fan_count: table.map(|t| t.fan_count).unwrap_or(2),
+                    });
+                }
+            }
+            snapshot.brightness_pct = wmi.monitor_brightness();
         }
         let last = last_applied();
         snapshot.power_mode = last.power_mode;
@@ -770,17 +1255,20 @@ pub fn set_power_mode(mode: EcPowerMode) -> Result<(), String> {
     wmi.system_control(25, mode.code() as u32)
         .map_err(|_| "WMI control failed".to_string())?;
     LAST.lock().unwrap_or_else(PoisonError::into_inner).power_mode = Some(mode);
-    persist_last();
+    persist_state();
     Ok(())
 }
 
 pub fn set_fan_mode(mode: EcFanMode) -> Result<(), String> {
+    if mode == EcFanMode::Custom {
+        return Err("自定义模式请通过应用曲线切换".to_string());
+    }
     let _guard = lock();
     let wmi = Wmi::open().map_err(|_| "WMI control failed".to_string())?;
     wmi.system_control(1, mode.code() as u32)
         .map_err(|_| "WMI control failed".to_string())?;
     LAST.lock().unwrap_or_else(PoisonError::into_inner).fan_mode = Some(mode);
-    persist_last();
+    persist_state();
     Ok(())
 }
 
@@ -791,16 +1279,262 @@ pub fn set_fan_offset(percent: u8) -> Result<(), String> {
     let _guard = lock();
     let wmi = Wmi::open().map_err(|_| "WMI control failed".to_string())?;
     let raw = ((percent as f64) * 255.0 / 100.0).round() as u32;
-    wmi.system_control(14, raw).map_err(|_| "WMI control failed".to_string())?;
-    LAST.lock().unwrap_or_else(PoisonError::into_inner).fan_offset_percent = Some(percent);
-    persist_last();
+    wmi.system_control(14, raw)
+        .map_err(|_| "WMI control failed".to_string())?;
+    LAST.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .fan_offset_percent = Some(percent);
+    persist_state();
     Ok(())
 }
 
-pub fn set_kb_brightness(level: u8) -> Result<(), String> {
+fn raw_from_percent(duty: u8) -> u8 {
+    ((duty as f64) * 2.55) as u8
+}
+
+fn validate_fan_curve(curve: &FanCurve) -> Result<(), String> {
+    let points = curve.points;
+    for window in points.windows(2) {
+        if window[1].temp <= window[0].temp {
+            return Err("温度点必须严格递增".to_string());
+        }
+    }
+    for point in points {
+        if point.duty > 100 {
+            return Err("占空比超出范围".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn write_fan_package(buf: &mut [u8], fan: usize, raw: &[u8; 8]) {
+    let base = 2 + fan * 4;
+    buf[base] = raw[2];
+    buf[base + 1] = raw[3];
+    buf[base + 2] = raw[4];
+    buf[base + 3] = raw[5];
+    let pct = |v: u8| (v as f64 / 255.0 * 100.0).round();
+    let slope = |d1: u8, t1: u8, d2: u8, t2: u8| -> i32 {
+        if t2 <= t1 {
+            0
+        } else {
+            (((pct(d2) - pct(d1)) / (t2 as f64 - t1 as f64)) * 2.55 * 16.0).round() as i32
+        }
+    };
+    let slopes = [
+        slope(raw[1], raw[0], raw[3], raw[2]),
+        slope(raw[3], raw[2], raw[5], raw[4]),
+        slope(raw[5], raw[4], raw[7], raw[6]),
+    ];
+    let base_r = 14 + fan * 6;
+    for (k, value) in slopes.iter().enumerate() {
+        let u = *value as u16;
+        buf[base_r + 2 * k] = (u >> 8) as u8;
+        buf[base_r + 2 * k + 1] = (u & 0xFF) as u8;
+    }
+}
+
+pub fn set_fan_curve(cpu: FanCurve, gpu: FanCurve) -> Result<(), String> {
     let _guard = lock();
     let wmi = Wmi::open().map_err(|_| "WMI control failed".to_string())?;
-    wmi.invoke("SetWhiteLedKB", Some(level as u32), "Data1")
-        .map_err(|_| "WMI control failed".to_string())
+    let pkg = wmi
+        .package_read()
+        .map_err(|_| "读取 EC 风扇曲线失败".to_string())?;
+    if pkg.len() < 40 {
+        return Err("EC 风扇曲线数据无效".to_string());
+    }
+    let defaults = parse_fan_table(&pkg).ok_or_else(|| "EC 风扇曲线数据无效".to_string())?;
+    let mut cpu_curve = defaults.cpu;
+    cpu_curve.points[1] = cpu.points[1];
+    cpu_curve.points[2] = cpu.points[2];
+    let mut gpu_curve = defaults.gpu;
+    gpu_curve.points[1] = gpu.points[1];
+    gpu_curve.points[2] = gpu.points[2];
+    validate_fan_curve(&cpu_curve)?;
+    validate_fan_curve(&gpu_curve)?;
+
+    let mut buf = vec![0u8; 255];
+    let raw_cpu = [
+        pkg[16],
+        pkg[17],
+        cpu_curve.points[1].temp,
+        raw_from_percent(cpu_curve.points[1].duty),
+        cpu_curve.points[2].temp,
+        raw_from_percent(cpu_curve.points[2].duty),
+        pkg[22],
+        pkg[23],
+    ];
+    let raw_gpu = [
+        pkg[24],
+        pkg[25],
+        gpu_curve.points[1].temp,
+        raw_from_percent(gpu_curve.points[1].duty),
+        gpu_curve.points[2].temp,
+        raw_from_percent(gpu_curve.points[2].duty),
+        pkg[30],
+        pkg[31],
+    ];
+    let raw_fan3 = [
+        pkg[32], pkg[33], pkg[34], pkg[35], pkg[36], pkg[37], pkg[38], pkg[39],
+    ];
+    write_fan_package(&mut buf, 0, &raw_cpu);
+    write_fan_package(&mut buf, 1, &raw_gpu);
+    write_fan_package(&mut buf, 2, &raw_fan3);
+    wmi.package_write(&buf)
+        .map_err(|_| "写入 EC 风扇曲线失败".to_string())?;
+    wmi.system_control(1, 6)
+        .map_err(|_| "切换自定义风扇失败".to_string())?;
+
+    *SAVED_CURVE.lock().unwrap_or_else(PoisonError::into_inner) = Some((cpu_curve, gpu_curve));
+    LAST.lock().unwrap_or_else(PoisonError::into_inner).fan_mode = Some(EcFanMode::Custom);
+    for (fan_key, curve) in [
+        (format!("{EC_KEY}\\Fan1"), cpu_curve),
+        (format!("{EC_KEY}\\Fan2"), gpu_curve),
+    ] {
+        reg_set_dword(&fan_key, "T2", curve.points[1].temp as u32);
+        reg_set_dword(&fan_key, "D2", curve.points[1].duty as u32);
+        reg_set_dword(&fan_key, "T3", curve.points[2].temp as u32);
+        reg_set_dword(&fan_key, "D3", curve.points[2].duty as u32);
+    }
+    persist_state();
+    Ok(())
+}
+
+const KB_RAW_LEVELS: [u32; 5] = [0, 47, 95, 143, 191];
+
+pub fn set_kb_state(
+    level: u8,
+    mode: u8,
+    left: [u8; 3],
+    mid: [u8; 3],
+    right: [u8; 3],
+) -> Result<(), String> {
+    let level = level.min(4);
+    let mode = if mode <= 8 { mode } else { 1 };
+    let _guard = lock();
+    let wmi = Wmi::open().map_err(|_| "WMI control failed".to_string())?;
+    let fail = || "键盘背光控制失败".to_string();
+    let send_color = |sub: u32, rgb: [u8; 3]| -> Result<(), ()> {
+        let r = rgb[0] as u32;
+        let g = rgb[1] as u32;
+        let b = rgb[2] as u32;
+        let scaled_b = ((b as f64) * 200.0 / 255.0).round() as u32;
+        let data = ((sub & 0xFF) << 24) | (scaled_b << 16) | (r << 8) | g;
+        wmi.invoke("SetKBLED", Some(data), "Data1").map(|_| ())
+    };
+
+    wmi.invoke(
+        "SetKBLED",
+        Some(0xF400_0000 | KB_RAW_LEVELS[level as usize]),
+        "Data1",
+    )
+    .map_err(|_| fail())?;
+    std::thread::sleep(Duration::from_millis(200));
+    match mode {
+        0 => {
+            wmi.invoke("SetKBLED", Some(0x7000_0000), "Data1")
+                .map_err(|_| fail())?;
+        }
+        2 => {
+            send_color(0xF0, left).map_err(|_| fail())?;
+            send_color(0xF1, mid).map_err(|_| fail())?;
+            send_color(0xF2, right).map_err(|_| fail())?;
+            wmi.invoke("SetKBLED", Some(0x1002_A000), "Data1")
+                .map_err(|_| fail())?;
+        }
+        3 => {
+            wmi.invoke("SetKBLED", Some(0x3301_0000), "Data1")
+                .map_err(|_| fail())?;
+        }
+        4 => {
+            wmi.invoke("SetKBLED", Some(0xB000_0000), "Data1")
+                .map_err(|_| fail())?;
+        }
+        5 => {
+            wmi.invoke("SetKBLED", Some(0x8000_0000), "Data1")
+                .map_err(|_| fail())?;
+        }
+        6 => {
+            wmi.invoke("SetKBLED", Some(0x9000_0000), "Data1")
+                .map_err(|_| fail())?;
+        }
+        7 => {
+            wmi.invoke("SetKBLED", Some(0xA000_0000), "Data1")
+                .map_err(|_| fail())?;
+        }
+        _ => {
+            send_color(0xF0, left).map_err(|_| fail())?;
+            send_color(0xF1, mid).map_err(|_| fail())?;
+            send_color(0xF2, right).map_err(|_| fail())?;
+            wmi.invoke("SetKBLED", Some(0), "Data1")
+                .map_err(|_| fail())?;
+        }
+    }
+    let enable = if level == 0 { 7u32 } else { 0x0007_F001u32 };
+    wmi.invoke("SetKBLED", Some(0xE000_0000 | enable), "Data1")
+        .map_err(|_| fail())?;
+    write_kb_registry(level, mode, left, mid, right);
+    Ok(())
+}
+
+pub fn set_kb_sleep(secs: u32) -> Result<(), String> {
+    if secs > 86_400 {
+        return Err("休眠时间超出范围".to_string());
+    }
+    let _guard = lock();
+    let wmi = Wmi::open().map_err(|_| "WMI control failed".to_string())?;
+    let data = if secs == 0 {
+        0
+    } else {
+        ((secs & 0xFFFF) << 8) | 0xFF
+    };
+    wmi.system_control(24, data)
+        .map_err(|_| "设置键盘休眠时间失败".to_string())?;
+    *KB_SLEEP_SECS.lock().unwrap_or_else(PoisonError::into_inner) = secs;
+    persist_state();
+    Ok(())
+}
+
+pub fn set_brightness(percent: u8) -> Result<(), String> {
+    let _guard = lock();
+    let wmi = Wmi::open().map_err(|_| "WMI control failed".to_string())?;
+    wmi.set_monitor_brightness(percent.min(100))
+        .map_err(|_| "设置屏幕亮度失败".to_string())
+}
+
+pub fn set_touchpad(on: bool) -> Result<(), String> {
+    let _guard = lock();
+    let wmi = Wmi::open().map_err(|_| "WMI control failed".to_string())?;
+    wmi.invoke("SetTP", Some(on as u32), "Data1")
         .map(|_| ())
+        .map_err(|_| "切换触控板失败".to_string())
+}
+
+pub fn set_camera(on: bool) -> Result<(), String> {
+    let _guard = lock();
+    let wmi = Wmi::open().map_err(|_| "WMI control failed".to_string())?;
+    wmi.invoke("SetCamera", Some(on as u32), "Data1")
+        .map(|_| ())
+        .map_err(|_| "切换摄像头失败".to_string())
+}
+
+pub fn set_left_win(disabled: bool) -> Result<(), String> {
+    let _guard = lock();
+    let wmi = Wmi::open().map_err(|_| "WMI control failed".to_string())?;
+    wmi.system_control(5, disabled as u32)
+        .map_err(|_| "设置左 Win 键失败".to_string())?;
+    reg_set_dword(
+        "Software\\ControlCenter2.0",
+        "LeftWinKey",
+        disabled as u32,
+    );
+    Ok(())
+}
+
+pub fn set_lcd_off() -> Result<(), String> {
+    let _guard = lock();
+    let wmi = Wmi::open().map_err(|_| "WMI control failed".to_string())?;
+    wmi.invoke("SetBacklightOff", Some(0), "Data1")
+        .map(|_| ())
+        .map_err(|_| "关闭屏幕失败".to_string())
 }
