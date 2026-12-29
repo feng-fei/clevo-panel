@@ -1,1 +1,0 @@
-GTX 1070 Max-Q 驱动级 VBIOS TDP 覆盖辅助工具（离线/恢复用）。主功能已内置在 Clevo Control Center 的『显卡调校』页。用法见安装目录 tools\power-override-tool 下的脚本：set_power_override.ps1 -Watts N、remove_power_override.ps1、show_power_override.ps1。
