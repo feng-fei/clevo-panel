@@ -66,7 +66,7 @@ const PL2_MIN_W: u32 = 5;
 const PL2_MAX_W: u32 = 90;
 
 // 电压偏移仅开放降压范围
-const VOLTAGE_MIN_MV: i32 = -150;
+const VOLTAGE_MIN_MV: i32 = -200;
 const VOLTAGE_MAX_MV: i32 = 0;
 
 // CPU 倍频上限范围（x100 MHz = 0.8..5.0 GHz）
@@ -703,7 +703,7 @@ fn build_info() -> XtuInfo {
 
     if supports_voltage {
         notes.push(format!(
-            "CPU 核心电压偏移通过 MSR 0x150 OC Mailbox 读写（Coffee Lake Core+Cache 双平面、所有逻辑 CPU），允许范围 {}~{} mV（仅降压，建议 -50/-80 mV 逐步测试）。",
+            "CPU 核心电压偏移通过 MSR 0x150 OC Mailbox 读写（Coffee Lake Core+Cache 双平面、所有逻辑 CPU），允许范围 {}~{} mV（仅降压；建议从 -50/-80 mV 逐步测试，-200 mV 属极限设置，可能不稳定/蓝屏/无法开机，重启即可恢复默认）。",
             VOLTAGE_MIN_MV, VOLTAGE_MAX_MV
         ));
     } else {

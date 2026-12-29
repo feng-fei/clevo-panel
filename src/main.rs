@@ -2060,7 +2060,7 @@ impl App {
                     .color(TEXT),
             );
             if xtu.supports_voltage {
-                let vmin = xtu.voltage_offset_min_mv.unwrap_or(-150) as f32;
+                let vmin = xtu.voltage_offset_min_mv.unwrap_or(-200) as f32;
                 let vmax = xtu.voltage_offset_max_mv.unwrap_or(0) as f32;
                 let cur_mv = self.cpu_voltage.round() as i32;
                 ui.label(
@@ -2081,7 +2081,7 @@ impl App {
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("预设").size(12.0).color(MUTED));
-                    for v in [0i32, -50, -80, -100] {
+                    for v in [0i32, -50, -80, -100, -150, -200] {
                         let label = format!("{v} mV");
                         if chip(ui, &label, cur_mv == v).clicked() {
                             self.cpu_voltage = v as f32;
@@ -2091,7 +2091,7 @@ impl App {
                 });
                 ui.label(
                     egui::RichText::new(
-                        "-80 mV 为常用稳定降压参考；降压可减少发热，过度降压可能蓝屏/重启",
+                        "-80 mV 为常用稳定降压参考；-150/-200 mV 属极限设置，过度降压可能蓝屏/死机，重启即可恢复",
                     )
                     .size(11.5)
                     .color(MUTED),
@@ -2144,7 +2144,7 @@ impl App {
                                 .color(MUTED),
                             );
                             ui.add(
-                                egui::Slider::new(&mut self.cpu_voltage, -150.0..=0.0)
+                                egui::Slider::new(&mut self.cpu_voltage, -200.0..=0.0)
                                     .step_by(5.0)
                                     .suffix(" mV"),
                             );
