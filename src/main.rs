@@ -331,8 +331,6 @@ impl App {
             .spawn(move || {
                 let initial = ec::snapshot();
                 let autostart_enabled = autostart::is_enabled();
-                let disks = disk::probe();
-                let (disk_idle_ac, disk_idle_dc) = disk::idle_timeout();
                 let overclock_info = overclock::probe();
                 let gpu_offsets = overclock::get_gpu_clock_offsets();
                 let gpu_limits = overclock::gpu_clock_offset_limits();
@@ -345,9 +343,6 @@ impl App {
                     let mut s = lock_shared(&worker_shared);
                     s.snapshot = initial;
                     s.autostart = autostart_enabled;
-                    s.disks = disks;
-                    s.disk_idle_ac = disk_idle_ac;
-                    s.disk_idle_dc = disk_idle_dc;
                     s.overclock = overclock_info;
                     s.gpu_offsets = gpu_offsets;
                     s.gpu_limits = gpu_limits;
@@ -356,6 +351,14 @@ impl App {
                     s.display_modes = display_modes;
                     s.clevo_extras = clevo_extras;
                     s.xtu = xtu_info;
+                }
+                let disks = disk::probe();
+                let (disk_idle_ac, disk_idle_dc) = disk::idle_timeout();
+                {
+                    let mut s = lock_shared(&worker_shared);
+                    s.disks = disks;
+                    s.disk_idle_ac = disk_idle_ac;
+                    s.disk_idle_dc = disk_idle_dc;
                 }
                 let radios = sysctl::radio_switches();
                 let adaptive_brightness = sysctl::adaptive_brightness();

@@ -8,7 +8,6 @@
 //! * HDD idle timeout uses the active Windows power scheme `SUB_DISK/DISKIDLE`.
 
 use std::ffi::c_void;
-use std::os::windows::process::CommandExt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -35,7 +34,7 @@ use crate::ec;
 use crate::types::DiskInfo;
 
 const CACHE_TTL: Duration = Duration::from_secs(6);
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const IOCTL_ATA_PASS_THROUGH: u32 = 0x0004_D02C;
 
 // GUID_DISK_SUBGROUP {0012EE47-9041-4B5D-9B77-535FBA8B1442}
 const GUID_DISK_SUBGROUP: GUID =
@@ -211,66 +210,140 @@ fn nvme_smart(index: u32) -> Option<NvmeSmart> {
     Some(smart)
 }
 
+#[repr(C)]
+struct AtaPassThrough {
+    length: u16,
+    ata_flags: u16,
+    path_id: u8,
+    target_id: u8,
+    lun: u8,
+    reserved_as_uchar: u8,
+    data_transfer_length: u32,
+    time_out_value: u32,
+    reserved_as_ulong: u32,
+    data_buffer_offset: usize,
+    previous_task_file: [u8; 8],
+    current_task_file: [u8; 8],
+}
+const _: () = assert!(std::mem::size_of::<AtaPassThrough>() == 48);
+
 #[derive(Default)]
-struct RelCounter {
-    device_id: String,
-    temperature: Option<u32>,
+struct SataSmart {
+    temperature_c: Option<u16>,
     power_on_hours: Option<u64>,
-    start_stop: Option<u64>,
-    load_unload: Option<u64>,
-    read_errors: Option<u64>,
-    write_errors: Option<u64>,
-    wear: Option<u32>,
+    start_stop_cycles: Option<u64>,
+    load_unload_cycles: Option<u64>,
+    media_errors: Option<u64>,
 }
 
-fn parse_opt_u64(s: &str) -> Option<u64> {
-    let t = s.trim();
-    if t.is_empty() {
-        None
-    } else {
-        t.parse::<u64>().ok()
+/// Reads SATA SMART READ DATA (ATA command 0xB0 / feature 0xD0) through
+/// IOCTL_ATA_PASS_THROUGH.  The Intel RAID miniport rejects the _DIRECT
+/// variant with ERROR_NOT_ENOUGH_MEMORY, so the buffered IOCTL is used.
+fn sata_smart(index: u32) -> Option<SataSmart> {
+    let path = format!(r"\\.\PhysicalDrive{index}");
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
     }
-}
+    .ok()?;
 
-/// Storage reliability counters are exposed by the Storage provider only
-/// through the per-disk association (`Get-StorageReliabilityCounter`); a plain
-/// WMI class query returns nothing.  One short PowerShell call every cache
-/// window fetches the SATA/HDD temperature and SMART counters.
-fn reliability_counters() -> Vec<RelCounter> {
-    let script = "$ErrorActionPreference='SilentlyContinue'; Get-PhysicalDisk | ForEach-Object { $r = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue; if ($r) { Write-Output (\"$($_.DeviceId)|$($r.Temperature)|$($r.PowerOnHours)|$($r.StartStopCycleCount)|$($r.LoadUnloadCycleCount)|$($r.ReadErrorsTotal)|$($r.WriteErrorsTotal)|$($r.Wear)\" ) } }";
-    let output = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let Ok(output) = output else {
-        return Vec::new();
+    let data_offset = 64usize;
+    let total = data_offset + 512;
+    let mut buf = vec![0u8; total];
+    let mut ata = AtaPassThrough {
+        length: std::mem::size_of::<AtaPassThrough>() as u16,
+        ata_flags: 0x02, // ATA_FLAGS_DATA_IN
+        path_id: 0,
+        target_id: 0,
+        lun: 0,
+        reserved_as_uchar: 0,
+        data_transfer_length: 512,
+        time_out_value: 10,
+        reserved_as_ulong: 0,
+        data_buffer_offset: data_offset,
+        previous_task_file: [0; 8],
+        current_task_file: [0; 8],
     };
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut rows = Vec::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() < 8 {
-            continue;
-        }
-        rows.push(RelCounter {
-            device_id: parts[0].trim().to_string(),
-            temperature: parse_opt_u64(parts[1]).map(|v| v as u32),
-            power_on_hours: parse_opt_u64(parts[2]),
-            start_stop: parse_opt_u64(parts[3]),
-            load_unload: parse_opt_u64(parts[4]),
-            read_errors: parse_opt_u64(parts[5]),
-            write_errors: parse_opt_u64(parts[6]),
-            wear: parse_opt_u64(parts[7]).map(|v| v as u32),
-        });
+    ata.current_task_file[0] = 0xD0; // SMART READ DATA
+    ata.current_task_file[1] = 0x01;
+    ata.current_task_file[3] = 0x4F;
+    ata.current_task_file[4] = 0xC2;
+    ata.current_task_file[6] = 0xB0; // ATA command SMART
+    let ata_size = std::mem::size_of::<AtaPassThrough>();
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            &ata as *const _ as *const u8,
+            buf.as_mut_ptr(),
+            ata_size,
+        );
     }
-    rows
+
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_ATA_PASS_THROUGH,
+            Some(buf.as_ptr().cast()),
+            buf.len() as u32,
+            Some(buf.as_mut_ptr().cast()),
+            buf.len() as u32,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .is_ok();
+    if !ok || returned < (data_offset + 362) as u32 {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return None;
+    }
+    let data = &buf[data_offset..data_offset + 512];
+    let mut smart = SataSmart::default();
+    let mut temp_194: Option<u16> = None;
+    let mut temp_190: Option<u16> = None;
+    for i in 0..30usize {
+        let off = 2 + i * 12;
+        let id = data[off];
+        if id == 0 {
+            break;
+        }
+        let raw = &data[off + 5..off + 11];
+        match id {
+            4 => smart.start_stop_cycles = Some(u16::from_le_bytes([raw[0], raw[1]]) as u64),
+            9 => smart.power_on_hours =
+                Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as u64),
+            193 => smart.load_unload_cycles =
+                Some(u16::from_le_bytes([raw[0], raw[1]]) as u64),
+            194 => temp_194 = Some(raw[0] as u16),
+            190 => temp_190 = Some(raw[0] as u16),
+            198 => smart.media_errors =
+                Some(u16::from_le_bytes([raw[0], raw[1]]) as u64),
+            _ => {}
+        }
+    }
+    smart.temperature_c = temp_194.or(temp_190).filter(|&t| t > 0 && t <= 120);
+    smart.power_on_hours = smart.power_on_hours.filter(|&h| h > 0);
+    smart.start_stop_cycles = smart.start_stop_cycles.filter(|&v| v > 0);
+    smart.load_unload_cycles = smart.load_unload_cycles.filter(|&v| v > 0);
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    Some(smart)
 }
 
 fn probe_uncached() -> Vec<DiskInfo> {
     let physical = ec::storage_wmi_rows(
         "SELECT DeviceId, FriendlyName, MediaType, BusType, Size, HealthStatus, FirmwareVersion FROM MSFT_PhysicalDisk",
     );
-    let reliability = reliability_counters();
 
     let mut disks: Vec<DiskInfo> = Vec::new();
     for row in &physical {
@@ -306,38 +379,22 @@ fn probe_uncached() -> Vec<DiskInfo> {
             ..DiskInfo::default()
         };
 
-        if let Some(rel) = reliability.iter().find(|r| r.device_id == id_text) {
-            if let Some(t) = rel.temperature {
-                if t > 0 && t <= 120 {
-                    d.temperature_c = Some(t as u16);
+        if bus != "NVMe" {
+            if let Some(smart) = sata_smart(index) {
+                if let Some(t) = smart.temperature_c {
+                    d.temperature_c = Some(t);
                 }
-            }
-            if let Some(h) = rel.power_on_hours {
-                if h > 0 {
-                    d.power_on_hours = Some(h);
+                if smart.power_on_hours.is_some() {
+                    d.power_on_hours = smart.power_on_hours;
                 }
-            }
-            if let Some(v) = rel.start_stop {
-                if v > 0 {
-                    d.start_stop_cycles = Some(v);
+                if smart.start_stop_cycles.is_some() {
+                    d.start_stop_cycles = smart.start_stop_cycles;
                 }
-            }
-            if let Some(v) = rel.load_unload {
-                if v > 0 {
-                    d.load_unload_cycles = Some(v);
+                if smart.load_unload_cycles.is_some() {
+                    d.load_unload_cycles = smart.load_unload_cycles;
                 }
-            }
-            if let Some(v) = rel.read_errors {
-                d.read_errors = Some(v);
-            }
-            if let Some(v) = rel.write_errors {
-                d.write_errors = Some(v);
-            }
-            if media == "SSD" {
-                if let Some(w) = rel.wear {
-                    if w <= 100 {
-                        d.wear_pct = Some(w as u16);
-                    }
+                if smart.media_errors.is_some() {
+                    d.media_errors = smart.media_errors;
                 }
             }
         }
