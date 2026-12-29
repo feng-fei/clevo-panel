@@ -88,6 +88,32 @@ pub struct DisplayDevice {
     pub refresh_hz: u32,
 }
 
+/// One physical disk (NVMe / SATA HDD / SSD) with SMART / health details.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiskInfo {
+    pub index: u32,
+    pub name: String,
+    pub bus: String,
+    pub media: String,
+    pub size_bytes: u64,
+    pub firmware: String,
+    pub health: String,
+    pub temperature_c: Option<u16>,
+    pub critical_warning: Option<u8>,
+    pub available_spare_pct: Option<u8>,
+    pub wear_pct: Option<u16>,
+    pub power_on_hours: Option<u64>,
+    pub power_cycles: Option<u64>,
+    pub unsafe_shutdowns: Option<u64>,
+    pub media_errors: Option<u64>,
+    pub read_errors: Option<u64>,
+    pub write_errors: Option<u64>,
+    pub start_stop_cycles: Option<u64>,
+    pub load_unload_cycles: Option<u64>,
+    pub data_read_bytes: Option<u64>,
+    pub data_written_bytes: Option<u64>,
+}
+
 /// One PnP device relevant to the hardware / I2C topology.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BusDevice {

@@ -4,6 +4,7 @@
 mod audio;
 mod autostart;
 mod bluetooth;
+mod disk;
 mod ec;
 mod extra;
 mod fingerprint;
@@ -23,7 +24,7 @@ use std::fmt::Write as _;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use types::{EcFanMode, EcPowerMode, EcSnapshot, FanCurve, FanPoint, FanTable};
+use types::{DiskInfo, EcFanMode, EcPowerMode, EcSnapshot, FanCurve, FanPoint, FanTable};
 
 const BG: egui::Color32 = egui::Color32::from_rgb(11, 15, 22);
 const SIDEBAR: egui::Color32 = egui::Color32::from_rgb(14, 20, 30);
@@ -157,6 +158,7 @@ enum Command {
     SbSetProfile(String),
     SbLaunch,
     SetAutostart(bool),
+    SetDiskIdle(u32),
 }
 
 impl Command {
@@ -218,6 +220,7 @@ impl Command {
             Self::SbSetProfile(profile) => sbconnect::set_profile(&profile),
             Self::SbLaunch => sbconnect::launch_app(),
             Self::SetAutostart(on) => autostart::set_enabled(on),
+            Self::SetDiskIdle(secs) => disk::set_idle_timeout_seconds(secs),
         }
     }
 }
@@ -246,6 +249,9 @@ struct Shared {
     touchpad: touchpad::TouchpadInfo,
     fingerprint: fingerprint::FingerprintInfo,
     sb: sbconnect::SbConnectInfo,
+    disks: Vec<DiskInfo>,
+    disk_idle_ac: Option<u32>,
+    disk_idle_dc: Option<u32>,
 }
 
 fn lock_shared(m: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
@@ -325,6 +331,8 @@ impl App {
             .spawn(move || {
                 let initial = ec::snapshot();
                 let autostart_enabled = autostart::is_enabled();
+                let disks = disk::probe();
+                let (disk_idle_ac, disk_idle_dc) = disk::idle_timeout();
                 let overclock_info = overclock::probe();
                 let gpu_offsets = overclock::get_gpu_clock_offsets();
                 let gpu_limits = overclock::gpu_clock_offset_limits();
@@ -337,6 +345,9 @@ impl App {
                     let mut s = lock_shared(&worker_shared);
                     s.snapshot = initial;
                     s.autostart = autostart_enabled;
+                    s.disks = disks;
+                    s.disk_idle_ac = disk_idle_ac;
+                    s.disk_idle_dc = disk_idle_dc;
                     s.overclock = overclock_info;
                     s.gpu_offsets = gpu_offsets;
                     s.gpu_limits = gpu_limits;
@@ -437,6 +448,8 @@ impl App {
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
                     let snapshot = ec::snapshot();
+                    let disks = disk::probe();
+                    let (disk_idle_ac, disk_idle_dc) = disk::idle_timeout();
                     let gpu_offsets = overclock::get_gpu_clock_offsets();
                     let refreshed = if ran_command {
                         Some((
@@ -490,6 +503,9 @@ impl App {
                     {
                         let mut s = lock_shared(&worker_shared);
                         s.snapshot = snapshot;
+                        s.disks = disks;
+                        s.disk_idle_ac = disk_idle_ac;
+                        s.disk_idle_dc = disk_idle_dc;
                         s.gpu_offsets = gpu_offsets;
                         s.xtu = xtu_info;
                         if let Some((schemes, overlay, limits)) = refreshed {
@@ -720,6 +736,27 @@ fn gpu_temp_color(t: Option<u32>) -> egui::Color32 {
         Some(t) if t >= 70 => WARN,
         Some(_) => TEXT,
         None => MUTED,
+    }
+}
+
+fn disk_temp_color(t: Option<u16>) -> egui::Color32 {
+    match t {
+        Some(t) if t >= 55 => DANGER,
+        Some(t) if t >= 45 => WARN,
+        Some(_) => GOOD,
+        None => MUTED,
+    }
+}
+
+fn disk_health_color(health: &str) -> egui::Color32 {
+    if health.contains("健康") || health.eq_ignore_ascii_case("healthy") {
+        GOOD
+    } else if health.contains("警告") || health.eq_ignore_ascii_case("warning") {
+        WARN
+    } else if health.contains("异常") || health.eq_ignore_ascii_case("unhealthy") {
+        DANGER
+    } else {
+        MUTED
     }
 }
 
@@ -1596,6 +1633,23 @@ impl App {
                     PURPLE,
                     5.0,
                 );
+                let disk_txt = if shared.disks.is_empty() {
+                    "—".to_string()
+                } else {
+                    shared
+                        .disks
+                        .iter()
+                        .map(|d| {
+                            let t = d
+                                .temperature_c
+                                .map(|v| format!("{v} °C"))
+                                .unwrap_or_else(|| "—".into());
+                            format!("{} {}", clean_field(&d.bus), t)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                };
+                kv_row(c, "磁盘温度", &disk_txt, TEXT);
 
                 let c = &mut cols[1];
                 c.label(egui::RichText::new("GPU").size(12.0).strong().color(PURPLE));
@@ -4779,6 +4833,181 @@ impl App {
         ui.add_space(10.0);
 
         card(ui, |ui| {
+            let cnt = format!("{} 个设备", shared.disks.len());
+            card_header(ui, "磁盘（NVMe / HDD）", Some(cnt.as_str()), ACCENT);
+            ui.add_space(6.0);
+            if shared.disks.is_empty() {
+                ui.label(
+                    egui::RichText::new("未检测到磁盘（需要管理员权限读取 Storage WMI / NVMe SMART）")
+                        .size(12.5)
+                        .color(WARN),
+                );
+            }
+            for d in &shared.disks {
+                let hcol = disk_health_color(&d.health);
+                sub_card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        dot(ui, hcol, 8.0);
+                        ui.label(
+                            egui::RichText::new(clean_field(&d.name))
+                                .size(13.5)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        if !d.bus.trim().is_empty() {
+                            pill(ui, &clean_field(&d.bus), ACCENT);
+                        }
+                        if !d.media.trim().is_empty() {
+                            pill(ui, &clean_field(&d.media), PURPLE);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let t = d
+                                .temperature_c
+                                .map(|v| format!("{v} °C"))
+                                .unwrap_or_else(|| "—".into());
+                            ui.label(
+                                egui::RichText::new(t)
+                                    .size(20.0)
+                                    .strong()
+                                    .color(disk_temp_color(d.temperature_c)),
+                            );
+                        });
+                    });
+                    let cap_fw = format!(
+                        "{} · 固件 {}",
+                        fmt_bytes(d.size_bytes),
+                        clean_field(&d.firmware)
+                    );
+                    kv_row(ui, "容量 / 固件", &cap_fw, TEXT);
+                    kv_row(ui, "健康状态", &clean_field(&d.health), hcol);
+                    kv_row(
+                        ui,
+                        "设备温度",
+                        &d.temperature_c
+                            .map(|v| format!("{v} °C"))
+                            .unwrap_or_else(|| "未上报".into()),
+                        disk_temp_color(d.temperature_c),
+                    );
+                    if let Some(w) = d.wear_pct {
+                        let col = if w >= 90 {
+                            DANGER
+                        } else if w >= 70 {
+                            WARN
+                        } else {
+                            TEXT
+                        };
+                        kv_row(ui, "寿命已用", &format!("{w}%"), col);
+                    }
+                    if let Some(s) = d.available_spare_pct {
+                        kv_row(
+                            ui,
+                            "可用备用",
+                            &format!("{s}%"),
+                            if s < 10 { WARN } else { TEXT },
+                        );
+                    }
+                    if let Some(cw) = d.critical_warning {
+                        let (txt, col) = if cw == 0 {
+                            ("无".to_string(), GOOD)
+                        } else {
+                            (format!("0x{cw:02X}"), DANGER)
+                        };
+                        kv_row(ui, "NVMe 严重警告", &txt, col);
+                    }
+                    let mut smart: Vec<String> = Vec::new();
+                    if let Some(h) = d.power_on_hours {
+                        smart.push(format!("通电 {h} 小时"));
+                    }
+                    if let Some(c) = d.power_cycles {
+                        smart.push(format!("通电 {c} 次"));
+                    }
+                    if let Some(u) = d.unsafe_shutdowns {
+                        smart.push(format!("异常断电 {u} 次"));
+                    }
+                    if let Some(c) = d.start_stop_cycles {
+                        smart.push(format!("启停 {c} 次"));
+                    }
+                    if let Some(c) = d.load_unload_cycles {
+                        smart.push(format!("磁头加载/卸载 {c} 次"));
+                    }
+                    if !smart.is_empty() {
+                        kv_block(ui, "SMART 统计", &smart.join(" · "), TEXT);
+                    }
+                    let mut errs: Vec<String> = Vec::new();
+                    if let Some(v) = d.media_errors {
+                        errs.push(format!("媒体/不可纠正错误 {v}"));
+                    }
+                    if let Some(v) = d.read_errors {
+                        errs.push(format!("读取错误 {v}"));
+                    }
+                    if let Some(v) = d.write_errors {
+                        errs.push(format!("写入错误 {v}"));
+                    }
+                    if !errs.is_empty() {
+                        let bad = d
+                            .media_errors
+                            .or(d.read_errors)
+                            .or(d.write_errors)
+                            .unwrap_or(0)
+                            > 0;
+                        kv_block(ui, "错误计数", &errs.join(" · "), if bad { WARN } else { TEXT });
+                    }
+                    if d.data_read_bytes.is_some() || d.data_written_bytes.is_some() {
+                        let rb = d.data_read_bytes.map(fmt_bytes).unwrap_or_else(|| "—".into());
+                        let wb = d
+                            .data_written_bytes
+                            .map(fmt_bytes)
+                            .unwrap_or_else(|| "—".into());
+                        kv_row(ui, "累计读取 / 写入", &format!("{rb} / {wb}"), TEXT);
+                    }
+                });
+                ui.add_space(6.0);
+            }
+            ui.separator();
+            ui.add_space(4.0);
+            let idle_label = |v: Option<u32>| match v {
+                Some(0) => "从不".to_string(),
+                Some(s) => format!("{} 分钟", (s + 59) / 60),
+                None => "—".to_string(),
+            };
+            kv_row(
+                ui,
+                "机械硬盘空闲关闭（电源计划）",
+                &format!(
+                    "AC {} · DC {}",
+                    idle_label(shared.disk_idle_ac),
+                    idle_label(shared.disk_idle_dc)
+                ),
+                TEXT,
+            );
+            let to_min = |v: Option<u32>| {
+                v.map(|s| if s == 0 { 0 } else { (s + 59) / 60 })
+            };
+            let ac_min = to_min(shared.disk_idle_ac);
+            let dc_min = to_min(shared.disk_idle_dc);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("同时设置 AC/DC").size(12.0).color(MUTED));
+                for mins in [0u32, 1, 5, 10, 20, 30] {
+                    let active = ac_min == Some(mins) && dc_min == Some(mins);
+                    let label = if mins == 0 {
+                        "从不".to_string()
+                    } else {
+                        format!("{mins} 分钟")
+                    };
+                    if chip(ui, &label, active).clicked() && !pending {
+                        let _ = tx.send(Command::SetDiskIdle(mins * 60));
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new("通过 Windows 电源计划 SUB_DISK / DISKIDLE 调整机械硬盘空闲停转时间；0 = 从不关闭，NVMe 不受此项影响。")
+                    .size(11.5)
+                    .color(MUTED),
+            );
+        });
+        ui.add_space(10.0);
+
+        card(ui, |ui| {
             let cnt = format!("{} 个适配器", inv.gpus.len());
             card_header(ui, "显卡", Some(cnt.as_str()), PURPLE);
             ui.add_space(6.0);
@@ -5564,6 +5793,50 @@ fn build_report(s: &EcSnapshot, elevated: bool, pending: bool, shared: &Shared) 
     let _ = writeln!(out, "命令应用状态: {}", if pending { "正在应用" } else { "空闲" });
     let _ = writeln!(out, "持久化文件: {}", state_path());
     let _ = writeln!(out);
+    if !shared.disks.is_empty() {
+        let _ = writeln!(out, "[磁盘]");
+        for d in &shared.disks {
+            let temp = d
+                .temperature_c
+                .map(|v| format!("{v} °C"))
+                .unwrap_or_else(|| "未上报".into());
+            let mut line = format!(
+                "{} ({}/{}) {} · 固件 {} · 健康 {} · 温度 {}",
+                d.name,
+                d.bus,
+                d.media,
+                fmt_bytes(d.size_bytes),
+                clean_field(&d.firmware),
+                clean_field(&d.health),
+                temp
+            );
+            if let Some(w) = d.wear_pct {
+                let _ = write!(line, " · 寿命已用 {w}%");
+            }
+            if let Some(h) = d.power_on_hours {
+                let _ = write!(line, " · 通电 {h} 小时");
+            }
+            if let Some(u) = d.unsafe_shutdowns {
+                let _ = write!(line, " · 异常断电 {u}");
+            }
+            if let Some(m) = d.media_errors {
+                let _ = write!(line, " · 媒体错误 {m}");
+            }
+            let _ = writeln!(out, "{line}");
+        }
+        let idle = |v: Option<u32>| match v {
+            Some(0) => "从不".to_string(),
+            Some(secs) => format!("{} 分钟", (secs + 59) / 60),
+            None => "—".into(),
+        };
+        let _ = writeln!(
+            out,
+            "硬盘空闲关闭（电源计划）: AC {} / DC {}",
+            idle(shared.disk_idle_ac),
+            idle(shared.disk_idle_dc)
+        );
+        let _ = writeln!(out);
+    }
     let _ = writeln!(out, "[温度与风扇]");
     let _ = writeln!(out, "CPU 温度: {}", fmt_temp(s.cpu_temp_c));
     let _ = writeln!(

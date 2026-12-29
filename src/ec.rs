@@ -756,6 +756,25 @@ fn wmi_text(obj: &IWbemClassObject, name: &str) -> Option<String> {
     variant_to_text(&value)
 }
 
+pub(crate) fn storage_wmi_rows(query: &str) -> Vec<IWbemClassObject> {
+    connect_wmi("ROOT\\Microsoft\\Windows\\Storage")
+        .ok()
+        .and_then(|services| enumerate_wmi(&services, query).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn storage_wmi_text(obj: &IWbemClassObject, name: &str) -> Option<String> {
+    wmi_text(obj, name)
+}
+
+pub(crate) fn storage_wmi_u32(obj: &IWbemClassObject, name: &str) -> Option<u32> {
+    wmi_u32(obj, name)
+}
+
+pub(crate) fn storage_wmi_u64(obj: &IWbemClassObject, name: &str) -> Option<u64> {
+    wmi_u64(obj, name)
+}
+
 fn wbem_u32(obj: &IWbemClassObject, name: &str) -> Option<u32> {
     wmi_u32(obj, name)
 }
