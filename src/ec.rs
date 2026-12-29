@@ -1552,6 +1552,29 @@ impl<'a> EcCache<'a> {
         }
     }
 
+    /// Reads an EC temperature/byte with a few retries.  The EC data port on
+    /// this board occasionally returns the stale value 0x90 (144) under load,
+    /// so out-of-range values (> 115 C) are retried and finally treated as
+    /// unavailable instead of being displayed as a real temperature.
+    fn read_valid_temp(&mut self, addr: u8) -> Option<u8> {
+        for attempt in 0..3 {
+            self.values.retain(|&(a, _)| a != addr);
+            match self.ec.read_byte(addr) {
+                Ok(v) if (1..=115).contains(&v) => {
+                    self.values.push((addr, Some(v)));
+                    return Some(v);
+                }
+                _ => {
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+        }
+        self.values.push((addr, None));
+        None
+    }
+
     fn read_ascii(&mut self, start: u8, len: u8) -> Option<String> {
         let end = start.saturating_add(len);
         for _ in 0..4 {
@@ -1598,8 +1621,8 @@ impl<'a> EcCache<'a> {
 
 fn read_ec_snapshot(ec: &Ec) -> Result<EcSnapshot, ()> {
     let mut cache = EcCache::new(ec);
-    let cpu_temp = cache.read(0x07).ok();
-    let secondary_temp = cache.read(0xFC).ok();
+    let cpu_temp = cache.read_valid_temp(0x07);
+    let secondary_temp = cache.read_valid_temp(0xFC);
     let cpu_duty_raw = cache.read(0xCE).ok();
     let gpu_duty_raw = cache.read(0xCF).ok();
     let cpu_tach = match (cache.read(0xD0), cache.read(0xD1)) {

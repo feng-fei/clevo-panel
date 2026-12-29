@@ -840,7 +840,7 @@ fn push_hist(q: &mut VecDeque<f32>, v: Option<f32>) {
 fn ec_reg_note(addr: u8) -> &'static str {
     match addr {
         0x07 => "CPU 温度",
-        0xFC => "辅助温度",
+        0xFC => "辅助温度（0xFF=未提供/无效）",
         0x32 => "电池电压低字节",
         0x33 => "电池电压高字节",
         0x38 => "电池电量",
@@ -1511,7 +1511,10 @@ impl App {
     fn page_overview(&mut self, ui: &mut egui::Ui, s: &EcSnapshot, shared: &Shared) {
         let w4 = kpi_width(ui, 4);
         ui.horizontal_wrapped(|ui| {
-            let aux = format!("EC 0xFC 辅助 {}", fmt_temp(s.secondary_temp_c));
+            let aux = match s.secondary_temp_c {
+                Some(t) => format!("EC 0xFC 辅助 {t} °C"),
+                None => "EC 0xFC 辅助 —（未提供/无效）".to_string(),
+            };
             kpi_tile(
                 ui,
                 w4,
