@@ -184,9 +184,30 @@ pub const HOTKEYS: &[(u32, &str, &str)] = &[
     (0x8062, "ESS beep type 128", "observed; not implemented"),
 ];
 
+fn enabled_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|p| std::path::PathBuf::from(p).join("ClevoPanel").join("hotkeys.txt"))
+}
+
+fn load_enabled() -> bool {
+    enabled_file()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim() != "0")
+        .unwrap_or(true)
+}
+
 /// Enable or disable execution of hotkey actions (listening continues for diagnostics).
+/// The choice is persisted under %LOCALAPPDATA%\ClevoPanel\hotkeys.txt so users who keep
+/// the original Clevo Hotkey/HkeyTray stack can avoid double-handling without losing the
+/// diagnostic event log.
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::SeqCst);
+    if let Some(path) = enabled_file() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, if on { "1" } else { "0" });
+    }
 }
 
 /// Whether hotkey actions are currently executed.
@@ -207,6 +228,7 @@ pub fn start() {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
+    ENABLED.store(load_enabled(), Ordering::SeqCst);
 
     let (tx, rx) = mpsc::channel::<()>();
 

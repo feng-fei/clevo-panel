@@ -5343,6 +5343,25 @@ impl App {
             );
             let last = hotkeys::last_event().unwrap_or_else(|| "—".into());
             kv_row(ui, "最近事件", &last, TEXT);
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let on = hotkeys::enabled();
+                if ui
+                    .button(if on { "暂停本程序快捷键" } else { "恢复本程序快捷键" })
+                    .clicked()
+                {
+                    hotkeys::set_enabled(!on);
+                }
+                ui.label(
+                    egui::RichText::new(if on {
+                        "本程序正在处理 Fn 快捷键；如保留原厂 HkeyTray 建议暂停本项以避免重复触发"
+                    } else {
+                        "本程序暂不处理快捷键（仍记录事件码）；F1 等由原厂 Hotkey/HkeyTray 或 Windows 处理"
+                    })
+                    .size(11.5)
+                    .color(MUTED),
+                );
+            });
             ui.label(
                 egui::RichText::new("直接监听固件 CLEVO_EVENT WMI 事件，不依赖原厂 HotkeyService/HkeyTray 常驻程序：支持电源模式循环、风扇模式（Auto/Max/MAX-Q）、触控板开关、摄像头开关、键盘背光、显示切换等；亮度/音量/静音等标准键由 Windows 处理。")
                     .size(11.5)
