@@ -8,6 +8,7 @@
 //! * HDD idle timeout uses the active Windows power scheme `SUB_DISK/DISKIDLE`.
 
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,8 @@ use windows::Win32::System::Power::{
 use crate::ec;
 use crate::types::DiskInfo;
 
-const CACHE_TTL: Duration = Duration::from_secs(4);
+const CACHE_TTL: Duration = Duration::from_secs(6);
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // GUID_DISK_SUBGROUP {0012EE47-9041-4B5D-9B77-535FBA8B1442}
 const GUID_DISK_SUBGROUP: GUID =
@@ -209,13 +211,66 @@ fn nvme_smart(index: u32) -> Option<NvmeSmart> {
     Some(smart)
 }
 
+#[derive(Default)]
+struct RelCounter {
+    device_id: String,
+    temperature: Option<u32>,
+    power_on_hours: Option<u64>,
+    start_stop: Option<u64>,
+    load_unload: Option<u64>,
+    read_errors: Option<u64>,
+    write_errors: Option<u64>,
+    wear: Option<u32>,
+}
+
+fn parse_opt_u64(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        t.parse::<u64>().ok()
+    }
+}
+
+/// Storage reliability counters are exposed by the Storage provider only
+/// through the per-disk association (`Get-StorageReliabilityCounter`); a plain
+/// WMI class query returns nothing.  One short PowerShell call every cache
+/// window fetches the SATA/HDD temperature and SMART counters.
+fn reliability_counters() -> Vec<RelCounter> {
+    let script = "$ErrorActionPreference='SilentlyContinue'; Get-PhysicalDisk | ForEach-Object { $r = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue; if ($r) { Write-Output (\"$($_.DeviceId)|$($r.Temperature)|$($r.PowerOnHours)|$($r.StartStopCycleCount)|$($r.LoadUnloadCycleCount)|$($r.ReadErrorsTotal)|$($r.WriteErrorsTotal)|$($r.Wear)\" ) } }";
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() < 8 {
+            continue;
+        }
+        rows.push(RelCounter {
+            device_id: parts[0].trim().to_string(),
+            temperature: parse_opt_u64(parts[1]).map(|v| v as u32),
+            power_on_hours: parse_opt_u64(parts[2]),
+            start_stop: parse_opt_u64(parts[3]),
+            load_unload: parse_opt_u64(parts[4]),
+            read_errors: parse_opt_u64(parts[5]),
+            write_errors: parse_opt_u64(parts[6]),
+            wear: parse_opt_u64(parts[7]).map(|v| v as u32),
+        });
+    }
+    rows
+}
+
 fn probe_uncached() -> Vec<DiskInfo> {
     let physical = ec::storage_wmi_rows(
         "SELECT DeviceId, FriendlyName, MediaType, BusType, Size, HealthStatus, FirmwareVersion FROM MSFT_PhysicalDisk",
     );
-    let reliability = ec::storage_wmi_rows(
-        "SELECT DeviceId, Temperature, TemperatureMax, PowerOnHours, StartStopCycleCount, LoadUnloadCycleCount, ReadErrorsTotal, WriteErrorsTotal, ReadErrorsUncorrected, WriteErrorsUncorrected, Wear FROM MSFT_StorageReliabilityCounter",
-    );
+    let reliability = reliability_counters();
 
     let mut disks: Vec<DiskInfo> = Vec::new();
     for row in &physical {
@@ -251,44 +306,35 @@ fn probe_uncached() -> Vec<DiskInfo> {
             ..DiskInfo::default()
         };
 
-        if let Some(rel) = reliability.iter().find(|r| {
-            ec::storage_wmi_text(r, "DeviceId")
-                .map(|s| s.trim() == id_text)
-                .unwrap_or(false)
-        }) {
-            if let Some(t) = ec::storage_wmi_u32(rel, "Temperature") {
+        if let Some(rel) = reliability.iter().find(|r| r.device_id == id_text) {
+            if let Some(t) = rel.temperature {
                 if t > 0 && t <= 120 {
                     d.temperature_c = Some(t as u16);
                 }
             }
-            if let Some(h) = ec::storage_wmi_u64(rel, "PowerOnHours") {
+            if let Some(h) = rel.power_on_hours {
                 if h > 0 {
                     d.power_on_hours = Some(h);
                 }
             }
-            if let Some(v) = ec::storage_wmi_u64(rel, "StartStopCycleCount") {
+            if let Some(v) = rel.start_stop {
                 if v > 0 {
                     d.start_stop_cycles = Some(v);
                 }
             }
-            if let Some(v) = ec::storage_wmi_u64(rel, "LoadUnloadCycleCount") {
+            if let Some(v) = rel.load_unload {
                 if v > 0 {
                     d.load_unload_cycles = Some(v);
                 }
             }
-            if let Some(v) = ec::storage_wmi_u64(rel, "ReadErrorsTotal") {
+            if let Some(v) = rel.read_errors {
                 d.read_errors = Some(v);
             }
-            if let Some(v) = ec::storage_wmi_u64(rel, "WriteErrorsTotal") {
+            if let Some(v) = rel.write_errors {
                 d.write_errors = Some(v);
             }
-            if let Some(v) = ec::storage_wmi_u64(rel, "ReadErrorsUncorrected") {
-                if v > 0 && d.media_errors.is_none() {
-                    d.media_errors = Some(v);
-                }
-            }
             if media == "SSD" {
-                if let Some(w) = ec::storage_wmi_u32(rel, "Wear") {
+                if let Some(w) = rel.wear {
                     if w <= 100 {
                         d.wear_pct = Some(w as u16);
                     }
