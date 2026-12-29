@@ -11,8 +11,9 @@
 //! - CPU 倍频上限 MSR 0x1AD（Turbo Ratio Limit）在本机 BIOS 解锁 CPU 超频后可写：
 //!   初始值 0x0000272728282929 对应 1..6 核 41/41/40/40/39/39，实测改写 byte0 并恢复成功。
 //! - CPU 核心电压偏移走 MSR 0x150 OC Mailbox（cmd 0x10 读 / 0x11 写）：
-//!   最近一次直接测试写入仍被 BIOS/微码忽略（读回 0 mV），因此采用运行时探测，
-//!   不硬编码支持与否；探测失败时仅只读报告。
+//!   Coffee Lake 上 Core（平面 0）与 Cache（平面 2）必须同时写入相同偏移才会生效，
+//!   且需要写入所有逻辑 CPU；BIOS 中 CFG Lock 与 Overclocking Lock 都设为 Disabled
+//!   并保存重启后邮箱才可写。是否可用采用运行时探测，不硬编码支持与否。
 //!
 //! 所有写入只修改运行时 MSR，不写入注册表/BIOS，重启或睡眠后可能恢复 BIOS 默认值。
 //! 所有操作需要进程已提升权限（管理员），且 PawnIO 驱动处于运行状态。
@@ -28,6 +29,7 @@ use windows::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
 
 // ---------------------------------------------------------------------------
 // 公共 API 数据结构
@@ -88,6 +90,7 @@ const OC_CMD_READ: u32 = 0x10;
 const OC_CMD_WRITE: u32 = 0x11;
 const OC_BUSY: u64 = 1u64 << 63;
 const OC_PLANE_CORE: u32 = 0;
+const OC_PLANE_CACHE: u32 = 2;
 
 const PL1_FIELD: u64 = 0x7FFF;
 const PL2_FIELD: u64 = 0x7FFF << 32;
@@ -233,12 +236,6 @@ fn mv_to_offset_raw(mv: i32) -> i32 {
     (mv as f32 * 1024.0 / 1000.0).round() as i32
 }
 
-fn encode_offset_data(_base: u32, offset_mv: i32) -> u32 {
-    // 写入数据只包含 bits 31:21 的纯偏移字段（忽略 base 的其他低位）
-    let raw = mv_to_offset_raw(offset_mv);
-    ((raw as u32) & 0x7FF) << 21
-}
-
 fn decode_ratios(raw: u64) -> [u8; 6] {
     let mut out = [0u8; 6];
     for (i, b) in out.iter_mut().enumerate() {
@@ -267,6 +264,45 @@ fn fmt_ratios(r: &[u8; 6]) -> String {
 // Intel OC Mailbox（MSR 0x150）
 // ---------------------------------------------------------------------------
 
+fn logical_cpu_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 64)
+}
+
+/// 在每个逻辑 CPU 上依次执行 f，并把当前线程的亲和性恢复原状。
+/// Intel FIVR 电压偏移按核心维护，Linux undervolt / ThrottleStop 都会写入所有逻辑 CPU。
+fn on_all_cpus_indexed<T>(
+    mut f: impl FnMut(usize) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    let handle = unsafe { GetCurrentThread() };
+    let n = logical_cpu_count();
+    let mut results = Vec::with_capacity(n);
+    for cpu in 0..n {
+        let Some(mask) = 1usize.checked_shl(cpu as u32) else {
+            break;
+        };
+        let prev = unsafe { SetThreadAffinityMask(handle, mask) };
+        if prev == 0 {
+            if cpu == 0 {
+                return f(0).map(|v| vec![v]);
+            }
+            continue;
+        }
+        let result = f(cpu);
+        unsafe {
+            let _ = SetThreadAffinityMask(handle, prev);
+        }
+        results.push(result?);
+    }
+    Ok(results)
+}
+
+fn on_all_cpus<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<Vec<T>, String> {
+    on_all_cpus_indexed(|_| f())
+}
+
 fn oc_wait_idle(msr: &Msr) -> Result<u64, String> {
     for _ in 0..100 {
         let v = msr.read(MSR_OC_MAILBOX)?;
@@ -280,25 +316,56 @@ fn oc_wait_idle(msr: &Msr) -> Result<u64, String> {
 
 fn oc_command(msr: &Msr, cmd: u32, plane: u32, data: u32) -> Result<u32, String> {
     let _ = oc_wait_idle(msr)?;
-    let iface = cmd | ((plane & 0xFF) << 8) | (1u32 << 31);
+    // 高 32 位：bit63=1 触发命令，bit36=1，bit32=写标志(由 cmd 0x10/0x11 给出)，
+    // bits 42:40 = 电压平面号（对应高 32 位 bits 10:8）。
+    let iface = cmd | ((plane & 0x7) << 8) | (1u32 << 31);
     let value = ((iface as u64) << 32) | data as u64;
     msr.write(MSR_OC_MAILBOX, value)?;
     let v = oc_wait_idle(msr)?;
-    let status = ((v >> 32) as u32) & 0xFF;
-    if status != 0 {
-        return Err(format!(
-            "Intel OC Mailbox 命令 0x{cmd:02X} 失败（状态码 0x{status:02X}）"
-        ));
-    }
+    // 响应低 32 位 bits 31:21 为电压偏移字段，bits 42:40 为平面号。
     Ok(v as u32)
 }
 
-fn oc_read_data(msr: &Msr) -> Result<u32, String> {
-    oc_command(msr, OC_CMD_READ, OC_PLANE_CORE, 0)
+fn oc_read_plane_raw(msr: &Msr, plane: u32) -> Result<i32, String> {
+    let resp = oc_command(msr, OC_CMD_READ, plane, 0)?;
+    Ok(decode_offset_raw(resp))
 }
 
-fn oc_write_data(msr: &Msr, data: u32) -> Result<(), String> {
-    oc_command(msr, OC_CMD_WRITE, OC_PLANE_CORE, data).map(|_| ())
+fn oc_write_plane_raw(msr: &Msr, plane: u32, raw: i32) -> Result<(), String> {
+    let data = ((raw as u32) & 0x7FF) << 21;
+    oc_command(msr, OC_CMD_WRITE, plane, data).map(|_| ())
+}
+
+fn oc_read_all(msr: &Msr, plane: u32) -> Result<Vec<i32>, String> {
+    on_all_cpus(|| oc_read_plane_raw(msr, plane))
+}
+
+fn oc_write_all(msr: &Msr, plane: u32, raw: i32) -> Result<(), String> {
+    on_all_cpus(|| oc_write_plane_raw(msr, plane, raw)).map(|_| ())
+}
+
+/// 把某个平面恢复到给定的每 CPU 原始编码，并逐 CPU 读回确认（最多重试 3 次）。
+fn oc_restore_plane(msr: &Msr, plane: u32, values: &[i32]) -> bool {
+    for _ in 0..3 {
+        let attempt = on_all_cpus_indexed(|cpu| {
+            let raw = values
+                .get(cpu)
+                .copied()
+                .or_else(|| values.last().copied())
+                .unwrap_or(0);
+            oc_write_plane_raw(msr, plane, raw)?;
+            let rb = oc_read_plane_raw(msr, plane)?;
+            if rb != raw {
+                return Err(format!("恢复电压偏移失败（写入 {raw}，读回 {rb}）"));
+            }
+            Ok(())
+        });
+        if attempt.is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -311,7 +378,8 @@ struct Defaults {
     pl1_w: f32,
     pl2_w: f32,
     power_unit: f32,
-    voltage_orig_data: u32,
+    voltage_core_orig: Vec<i32>,
+    voltage_cache_orig: Vec<i32>,
     voltage_offset_orig_mv: i32,
     voltage_supported: bool,
     ratio_orig_raw: u64,
@@ -340,40 +408,38 @@ fn ensure_defaults(msr: &Msr) -> Result<Defaults, String> {
     let pl_raw = msr.read(MSR_PKG_POWER_LIMIT)?;
     let (pl1_w, pl2_w) = decode_pl(pl_raw, power_unit);
 
-    let (voltage_orig_data, voltage_offset_orig_mv, voltage_supported) = match oc_read_data(msr) {
-        Ok(orig) => {
-            let orig_mv = offset_raw_to_mv(decode_offset_raw(orig));
-            let mut writable = false;
-            let test_mv = -8;
-            let test_data = encode_offset_data(orig, test_mv);
-            if test_data != orig {
-                if oc_write_data(msr, test_data).is_ok() {
-                    if let Ok(rb) = oc_read_data(msr) {
-                        let rb_mv = offset_raw_to_mv(decode_offset_raw(rb));
-                        writable = rb_mv == test_mv;
-                    }
-                }
-                // 无论探测是否成功，都尽力恢复原始数据并确认恢复
-                let mut restored = false;
-                for _ in 0..3 {
-                    if oc_write_data(msr, orig).is_ok() {
-                        if let Ok(rb) = oc_read_data(msr) {
-                            if decode_offset_raw(rb) == decode_offset_raw(orig) {
-                                restored = true;
-                                break;
-                            }
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                if !restored {
-                    writable = false;
-                }
-            }
-            (orig, orig_mv, writable)
+    let cpu_count = logical_cpu_count();
+    let core_orig =
+        oc_read_all(msr, OC_PLANE_CORE).unwrap_or_else(|_| vec![0; cpu_count]);
+    let cache_orig =
+        oc_read_all(msr, OC_PLANE_CACHE).unwrap_or_else(|_| vec![0; cpu_count]);
+    let voltage_offset_orig_mv =
+        offset_raw_to_mv(core_orig.first().copied().unwrap_or(0));
+    let test_raw = mv_to_offset_raw(-8);
+    let mut voltage_supported = false;
+    if !core_orig.is_empty() {
+        let write_ok = oc_write_all(msr, OC_PLANE_CORE, test_raw).is_ok()
+            && oc_write_all(msr, OC_PLANE_CACHE, test_raw).is_ok();
+        if write_ok {
+            let core_rb = oc_read_all(msr, OC_PLANE_CORE).ok();
+            let cache_rb = oc_read_all(msr, OC_PLANE_CACHE).ok();
+            let core_ok = core_rb
+                .as_ref()
+                .map(|v| !v.is_empty() && v.iter().all(|&x| x == test_raw))
+                .unwrap_or(false);
+            let cache_ok = cache_rb
+                .as_ref()
+                .map(|v| !v.is_empty() && v.iter().all(|&x| x == test_raw))
+                .unwrap_or(false);
+            voltage_supported = core_ok && cache_ok;
         }
-        Err(_) => (0, 0, false),
-    };
+        // 无论探测是否成功，都恢复 Core 与 Cache 的原始值并逐 CPU 确认
+        let core_restored = oc_restore_plane(msr, OC_PLANE_CORE, &core_orig);
+        let cache_restored = oc_restore_plane(msr, OC_PLANE_CACHE, &cache_orig);
+        if !core_restored || !cache_restored {
+            voltage_supported = false;
+        }
+    }
 
     let (ratio_orig_raw, ratio_orig_bytes, ratio_supported) =
         match msr.read(MSR_TURBO_RATIO_LIMIT) {
@@ -414,7 +480,8 @@ fn ensure_defaults(msr: &Msr) -> Result<Defaults, String> {
         pl1_w,
         pl2_w,
         power_unit,
-        voltage_orig_data,
+        voltage_core_orig: core_orig,
+        voltage_cache_orig: cache_orig,
         voltage_offset_orig_mv,
         voltage_supported,
         ratio_orig_raw,
@@ -581,10 +648,10 @@ fn build_info() -> XtuInfo {
     let pl_locked = ((current_raw >> 63) & 1) != 0;
     let supports_pl = !pl_locked;
 
-    let voltage_offset_mv = match oc_read_data(&msr) {
-        Ok(data) => Some(offset_raw_to_mv(decode_offset_raw(data))),
-        Err(_) => None,
-    };
+    let voltage_offset_mv = oc_read_all(&msr, OC_PLANE_CORE)
+        .ok()
+        .and_then(|v| v.first().copied())
+        .map(offset_raw_to_mv);
     let supports_voltage = defaults.voltage_supported;
 
     let ratio_limits: Vec<u8> = match msr.read(MSR_TURBO_RATIO_LIMIT) {
@@ -636,11 +703,11 @@ fn build_info() -> XtuInfo {
 
     if supports_voltage {
         notes.push(format!(
-            "CPU 核心电压偏移通过 MSR 0x150 OC Mailbox 读写，允许范围 {}~{} mV（仅降压，建议 -50/-80 mV 逐步测试）。",
+            "CPU 核心电压偏移通过 MSR 0x150 OC Mailbox 读写（Coffee Lake Core+Cache 双平面、所有逻辑 CPU），允许范围 {}~{} mV（仅降压，建议 -50/-80 mV 逐步测试）。",
             VOLTAGE_MIN_MV, VOLTAGE_MAX_MV
         ));
     } else {
-        notes.push("当前 BIOS/微码忽略 MSR 0x150 OC Mailbox 写入（实测读回 0mV）；请在 BIOS 开启 OverClocking Feature/关闭 OC Lock，并确认之前 -80mV 的设置方式；支持后将自动允许读取与设置核心电压偏移（建议 -50/-80mV 逐步测试）。".to_string());
+        notes.push("当前 BIOS/固件未开放 MSR 0x150 OC Mailbox（写入探测读回 0 mV）。请在 BIOS 中把 CFG Lock 与 Overclocking Lock 都设为 Disabled，保存后重启；两项都关闭后仍不可写则说明该 BIOS/微码已在固件层锁死降压。".to_string());
     }
 
     if supports_ratio {
@@ -843,24 +910,38 @@ pub fn set_voltage_offset_mv(offset_mv: i32) -> Result<(), String> {
     let defaults = ensure_defaults(&msr)?;
     if !defaults.voltage_supported {
         return Err(format!(
-            "此机 BIOS/微码已锁定 CPU 核心电压偏移（MSR 0x150 OC Mailbox 写入被忽略，读回仍为 {} mV），无法设置 {} mV",
-            defaults.voltage_offset_orig_mv, offset_mv
+            "CPU 核心电压偏移当前被 BIOS/固件锁定（MSR 0x150 写入未生效，读回 {} mV）。请在 BIOS 中把 CFG Lock 和 Overclocking Lock 都设为 Disabled，保存并重启后再试。",
+            defaults.voltage_offset_orig_mv
         ));
     }
 
-    let current = oc_read_data(&msr).map_err(|e| format!("读取当前电压偏移失败：{e}"))?;
-    let target = encode_offset_data(current, offset_mv);
-    oc_write_data(&msr, target).map_err(|e| format!("写入电压偏移失败：{e}"))?;
-    let rb = oc_read_data(&msr).map_err(|e| format!("读回电压偏移失败：{e}"))?;
-    let rb_mv = offset_raw_to_mv(decode_offset_raw(rb));
-    if rb_mv != offset_mv {
-        let _ = oc_write_data(&msr, current);
-        return Err(format!(
-            "写入电压偏移后读回校验不一致（请求 {} mV，读回 {} mV），已尝试恢复原值",
-            offset_mv, rb_mv
-        ));
+    let current_core = oc_read_all(&msr, OC_PLANE_CORE)?;
+    let current_cache = oc_read_all(&msr, OC_PLANE_CACHE)?;
+    let target_raw = mv_to_offset_raw(offset_mv);
+
+    let result = (|| {
+        oc_write_all(&msr, OC_PLANE_CORE, target_raw)?;
+        oc_write_all(&msr, OC_PLANE_CACHE, target_raw)?;
+        let core_rb = oc_read_all(&msr, OC_PLANE_CORE)?;
+        let cache_rb = oc_read_all(&msr, OC_PLANE_CACHE)?;
+        let core_ok = !core_rb.is_empty() && core_rb.iter().all(|&v| v == target_raw);
+        let cache_ok = !cache_rb.is_empty() && cache_rb.iter().all(|&v| v == target_raw);
+        if !core_ok || !cache_ok {
+            return Err(format!(
+                "写入电压偏移后读回校验失败（请求 {} mV，Core 读回 {} mV，Cache 读回 {} mV）",
+                offset_mv,
+                core_rb.first().copied().map(offset_raw_to_mv).unwrap_or(0),
+                cache_rb.first().copied().map(offset_raw_to_mv).unwrap_or(0)
+            ));
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = oc_restore_plane(&msr, OC_PLANE_CORE, &current_core);
+        let _ = oc_restore_plane(&msr, OC_PLANE_CACHE, &current_cache);
     }
-    Ok(())
+    result
 }
 
 pub fn reset_voltage_offset() -> Result<(), String> {
@@ -868,21 +949,15 @@ pub fn reset_voltage_offset() -> Result<(), String> {
     let defaults = ensure_defaults(&msr)?;
     if !defaults.voltage_supported {
         return Err(format!(
-            "此机 BIOS/微码已锁定 CPU 核心电压偏移（MSR 0x150 OC Mailbox 写入被忽略，当前读回 {} mV），无法复位电压偏移",
+            "CPU 核心电压偏移当前被 BIOS/固件锁定（MSR 0x150 写入未生效，当前读回 {} mV），无法复位；请先在 BIOS 关闭 CFG Lock 和 Overclocking Lock 并保存重启",
             defaults.voltage_offset_orig_mv
         ));
     }
 
-    oc_write_data(&msr, defaults.voltage_orig_data)
-        .map_err(|e| format!("恢复默认电压偏移失败：{e}"))?;
-    let rb = oc_read_data(&msr).map_err(|e| format!("读回电压偏移失败：{e}"))?;
-    if decode_offset_raw(rb) != decode_offset_raw(defaults.voltage_orig_data) {
-        let rb_mv = offset_raw_to_mv(decode_offset_raw(rb));
-        let _ = oc_write_data(&msr, defaults.voltage_orig_data);
-        return Err(format!(
-            "恢复默认电压偏移后读回不一致（读回 {} mV）",
-            rb_mv
-        ));
+    let core_ok = oc_restore_plane(&msr, OC_PLANE_CORE, &defaults.voltage_core_orig);
+    let cache_ok = oc_restore_plane(&msr, OC_PLANE_CACHE, &defaults.voltage_cache_orig);
+    if !core_ok || !cache_ok {
+        return Err("恢复默认电压偏移后读回不一致（Core/Cache 未能同时恢复）".to_string());
     }
     Ok(())
 }

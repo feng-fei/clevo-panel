@@ -2117,7 +2117,7 @@ impl App {
                         ui.set_width(ui.available_width());
                         ui.label(
                             egui::RichText::new(
-                                "电压偏移不可用：当前 BIOS/微码忽略 MSR 0x150 OC Mailbox 写入（实测读回 0 mV）。请在 BIOS 开启 OverClocking Feature / 关闭 OC Lock 后重试；支持后将自动允许读取与设置核心电压偏移。",
+                                "电压偏移不可用：当前 BIOS/固件未开放 MSR 0x150 OC Mailbox（写入探测读回 0 mV）。请在 BIOS 的 Advanced 页把 CFG Lock 和 Overclocking Lock 都设为 Disabled，保存（F10）并重启后再试；两项都关闭后仍不可写则说明该 BIOS/微码已在固件层锁死降压。",
                             )
                             .size(12.0)
                             .color(egui::Color32::from_rgb(244, 200, 200)),
