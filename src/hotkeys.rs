@@ -17,7 +17,8 @@
 use std::os::windows::process::CommandExt;
 use std::ffi::c_void;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -97,6 +98,112 @@ fn kb_asleep(snap: &crate::types::EcSnapshot, level: u8) -> bool {
 }
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+static KEY_SEQ: AtomicU32 = AtomicU32::new(0);
+static LAST_KEY_TICK: AtomicU32 = AtomicU32::new(0);
+
+type KeyboardHookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
+
+#[repr(C)]
+struct KbdLlHookStruct {
+    vk_code: u32,
+    scan_code: u32,
+    flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetWindowsHookExW(
+        idhook: i32,
+        lpfn: Option<KeyboardHookProc>,
+        hmod: *mut c_void,
+        thread_id: u32,
+    ) -> *mut c_void;
+    fn CallNextHookEx(
+        hhk: *mut c_void,
+        ncode: i32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize;
+}
+
+const WH_KEYBOARD_LL: i32 = 13;
+
+unsafe extern "system" fn keyboard_hook(code: i32, wparam: usize, lparam: isize) -> isize {
+    if code >= 0 && lparam != 0 {
+        // WM_KEYDOWN=0x100, WM_SYSKEYDOWN=0x104
+        if wparam as u32 == 0x100 || wparam as u32 == 0x104 {
+            let _info = &*(lparam as *const KbdLlHookStruct);
+            LAST_KEY_TICK.store(unsafe { GetTickCount() }, Ordering::Relaxed);
+            KEY_SEQ.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// When EC has slept the keyboard backlight, the next physical key press should
+/// turn it back on without needing a dedicated backlight hotkey. A low-level
+/// keyboard hook timestamps every key press; this monitor notices the first key
+/// after an idle period >= the configured EC sleep timeout and re-applies the
+/// stored brightness/mode/colors through SetKBLED.
+fn start_kb_auto_wake() {
+    if std::env::var_os("CLEVO_NO_KB_AUTOWAKE").is_some() {
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("clevo-kb-autowake".into())
+        .spawn(|| {
+            let now = || unsafe { GetTickCount() };
+            let mut prev_tick = now();
+            let mut prev_seq = KEY_SEQ.load(Ordering::Relaxed);
+            loop {
+                thread::sleep(std::time::Duration::from_millis(120));
+                let secs = ec::kb_sleep_secs();
+                let seq = KEY_SEQ.load(Ordering::Relaxed);
+                if seq == prev_seq {
+                    // Keep the baseline fresh while auto-sleep is disabled, and avoid
+                    // treating a long idle gap before the feature was enabled as typing.
+                    if secs == 0 {
+                        prev_tick = now();
+                    }
+                    continue;
+                }
+                prev_seq = seq;
+                let tick = LAST_KEY_TICK.load(Ordering::Relaxed);
+                let elapsed = tick.wrapping_sub(prev_tick);
+                prev_tick = tick;
+                if secs == 0 || elapsed < secs.saturating_mul(1000) {
+                    continue;
+                }
+                // EC's inactivity timer elapsed while typing stopped; the next key
+                // is the wake trigger. Re-apply the stored backlight state.
+                let snap = ec::snapshot();
+                let level = snap
+                    .kb_level
+                    .or_else(|| snap.kb_brightness.map(|v| v.min(4) as u8))
+                    .unwrap_or(0)
+                    .min(4);
+                if level == 0 {
+                    continue;
+                }
+                let mode = snap.kb_mode.unwrap_or(0);
+                let left = snap.kb_left.unwrap_or([255, 255, 255]);
+                let mid = snap.kb_mid.unwrap_or([255, 255, 255]);
+                let right = snap.kb_right.unwrap_or([255, 255, 255]);
+                match ec::set_kb_state(level, mode, left, mid, right) {
+                    Ok(()) => set_last(format!(
+                        "keyboard backlight auto-wake on key press (level {level})"
+                    )),
+                    Err(e) => set_last(format!("keyboard backlight auto-wake failed: {e}")),
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        set_last(format!("keyboard auto-wake thread failed: {e}"));
+    }
+}
+
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static LAST_EVENT: Mutex<Option<String>> = Mutex::new(None);
 
@@ -589,6 +696,18 @@ fn listener_loop(tx: Sender<()>) {
         )
     }
     .ok();
+
+    // Low-level keyboard hook used only to timestamp key presses for automatic
+    // backlight wake after EC sleep. It must be installed on this message-loop thread.
+    if hwnd.is_some() {
+        unsafe {
+            let _hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), ptr::null_mut(), 0);
+            if _hook.is_null() {
+                set_last("keyboard wake hook install failed");
+            }
+        }
+    }
+    start_kb_auto_wake();
 
     let mut keepalive: Option<(IWbemServices, IWbemObjectSink)> = None;
     if let Err(e) = try_subscribe(&tx, &mut keepalive) {

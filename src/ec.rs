@@ -2128,6 +2128,10 @@ pub fn set_kb_state(
     Ok(())
 }
 
+pub fn kb_sleep_secs() -> u32 {
+    *KB_SLEEP_SECS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub fn set_kb_sleep(secs: u32) -> Result<(), String> {
     if secs > 86_400 {
         return Err("休眠时间超出范围".to_string());
