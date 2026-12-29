@@ -2,6 +2,7 @@
 //! Clevo Control Center — standalone EC / fan / keyboard-backlight / display control panel.
 
 mod audio;
+mod autostart;
 mod bluetooth;
 mod ec;
 mod extra;
@@ -155,6 +156,7 @@ enum Command {
     SbSetEnabled(bool),
     SbSetProfile(String),
     SbLaunch,
+    SetAutostart(bool),
 }
 
 impl Command {
@@ -215,6 +217,7 @@ impl Command {
             Self::SbSetEnabled(on) => sbconnect::set_enabled(on),
             Self::SbSetProfile(profile) => sbconnect::set_profile(&profile),
             Self::SbLaunch => sbconnect::launch_app(),
+            Self::SetAutostart(on) => autostart::set_enabled(on),
         }
     }
 }
@@ -222,6 +225,7 @@ impl Command {
 #[derive(Default, Clone)]
 struct Shared {
     snapshot: EcSnapshot,
+    autostart: bool,
     pending: bool,
     message: Option<String>,
     error: bool,
@@ -320,6 +324,7 @@ impl App {
             .name("clevo-ec-worker".into())
             .spawn(move || {
                 let initial = ec::snapshot();
+                let autostart_enabled = autostart::is_enabled();
                 let overclock_info = overclock::probe();
                 let gpu_offsets = overclock::get_gpu_clock_offsets();
                 let gpu_limits = overclock::gpu_clock_offset_limits();
@@ -331,6 +336,7 @@ impl App {
                 {
                     let mut s = lock_shared(&worker_shared);
                     s.snapshot = initial;
+                    s.autostart = autostart_enabled;
                     s.overclock = overclock_info;
                     s.gpu_offsets = gpu_offsets;
                     s.gpu_limits = gpu_limits;
@@ -374,6 +380,7 @@ impl App {
                         refresh_sb,
                         refresh_touchpad,
                         refresh_fingerprint,
+                        refresh_autostart,
                     ) = match rx.recv_timeout(Duration::from_secs(2)) {
                         Ok(command) => {
                             {
@@ -409,6 +416,7 @@ impl App {
                                 &command,
                                 Command::RefreshFingerprint | Command::StartBiometricService
                             );
+                            let refresh_autostart = matches!(&command, Command::SetAutostart(_));
                             let result = command.apply();
                             std::thread::sleep(Duration::from_millis(180));
                             (
@@ -420,10 +428,11 @@ impl App {
                                 refresh_sb,
                                 refresh_touchpad,
                                 refresh_fingerprint,
+                                refresh_autostart,
                             )
                         }
                         Err(RecvTimeoutError::Timeout) => {
-                            (None, false, false, false, false, false, false, false)
+                            (None, false, false, false, false, false, false, false, false)
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
@@ -472,6 +481,11 @@ impl App {
                     } else {
                         None
                     };
+                    let refreshed_autostart = if refresh_autostart {
+                        Some(autostart::is_enabled())
+                    } else {
+                        None
+                    };
                     let xtu_info = xtu::refresh();
                     {
                         let mut s = lock_shared(&worker_shared);
@@ -503,6 +517,9 @@ impl App {
                         }
                         if let Some(f) = refreshed_fingerprint {
                             s.fingerprint = f;
+                        }
+                        if let Some(enabled) = refreshed_autostart {
+                            s.autostart = enabled;
                         }
                         if let Some(result) = applied {
                             s.pending = false;
@@ -5067,6 +5084,44 @@ impl App {
                 &bh_txt,
                 "满充容量 / 设计容量",
                 if bh.is_some() { GOOD } else { MUTED },
+            );
+        });
+        ui.add_space(10.0);
+
+        card(ui, |ui| {
+            card_header(ui, "程序设置", Some("登录与启动"), ACCENT);
+            ui.add_space(4.0);
+            kv_row(
+                ui,
+                "开机自启动",
+                if shared.autostart { "已启用" } else { "未启用" },
+                if shared.autostart { GOOD } else { MUTED },
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let label = if shared.autostart {
+                    "关闭开机自启"
+                } else {
+                    "开启开机自启"
+                };
+                if ui.button(label).clicked() && !pending {
+                    let _ = self.tx.send(Command::SetAutostart(!shared.autostart));
+                }
+                ui.label(
+                    egui::RichText::new("通过 Windows 任务计划（登录时触发、最高权限）后台启动，不会弹 UAC；同一时间只运行一个实例，不会多出托盘图标。")
+                        .size(11.5)
+                        .color(MUTED),
+                );
+            });
+            ui.label(
+                egui::RichText::new(format!(
+                    "计划任务：ClevoControlCenterAutoStart · 路径：{}",
+                    std::env::current_exe()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| "—".into())
+                ))
+                .size(11.0)
+                .color(MUTED),
             );
         });
         ui.add_space(10.0);
