@@ -50,6 +50,52 @@ const RETRY_TIMER_ID: usize = 0x434C_564F;
 const RETRY_INTERVAL_MS: u32 = 5_000;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[repr(C)]
+struct LastInputInfo {
+    cb_size: u32,
+    dw_time: u32,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount() -> u32;
+}
+
+fn idle_ms() -> Option<u64> {
+    let mut info = LastInputInfo {
+        cb_size: std::mem::size_of::<LastInputInfo>() as u32,
+        dw_time: 0,
+    };
+    let ok = unsafe { GetLastInputInfo(&mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let now = unsafe { GetTickCount() };
+    Some(now.wrapping_sub(info.dw_time) as u64)
+}
+
+/// EC independently turns the keyboard backlight off after `kb_sleep_secs` of no
+/// user input, without changing the stored brightness level. Detect that state via
+/// the system-wide last-input tick so the next backlight key wakes the LEDs instead
+/// of treating the still-stored level as "already on".
+fn kb_asleep(snap: &crate::types::EcSnapshot, level: u8) -> bool {
+    if level == 0 {
+        return false;
+    }
+    let Some(secs) = snap.kb_sleep_secs.filter(|s| *s > 0) else {
+        return false;
+    };
+    match idle_ms() {
+        Some(age) => age >= (secs as u64) * 1000,
+        None => false,
+    }
+}
+
 static STARTED: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static LAST_EVENT: Mutex<Option<String>> = Mutex::new(None);
@@ -662,14 +708,24 @@ fn kb_backlight_step(delta: i32) -> Result<String, String> {
         .or_else(|| snap.kb_brightness.map(|v| v.min(4) as u8))
         .unwrap_or(0)
         .min(4);
-    let next = (level as i32 + delta).clamp(0, 4) as u8;
-    if next == level {
-        return Ok(format!("keyboard backlight unchanged (level {level})"));
-    }
     let mode = snap.kb_mode.unwrap_or(0);
     let left = snap.kb_left.unwrap_or([255, 255, 255]);
     let mid = snap.kb_mid.unwrap_or([255, 255, 255]);
     let right = snap.kb_right.unwrap_or([255, 255, 255]);
+    if kb_asleep(&snap, level) {
+        ec::set_kb_state(level, mode, left, mid, right)?;
+        return Ok(format!("keyboard backlight wake from sleep (level {level})"));
+    }
+    let next = (level as i32 + delta).clamp(0, 4) as u8;
+    if next == level {
+        // At max (or min) while awake: re-assert the level so a just-slept EC is woken
+        // even if the idle-time heuristic missed the exact sleep boundary.
+        if delta > 0 && level == 4 {
+            ec::set_kb_state(level, mode, left, mid, right)?;
+            return Ok("keyboard backlight re-asserted (level 4)".to_string());
+        }
+        return Ok(format!("keyboard backlight unchanged (level {level})"));
+    }
     ec::set_kb_state(next, mode, left, mid, right)?;
     Ok(format!("keyboard backlight level {level} -> {next}"))
 }
@@ -681,11 +737,15 @@ fn kb_backlight_toggle() -> Result<String, String> {
         .or_else(|| snap.kb_brightness.map(|v| v.min(4) as u8))
         .unwrap_or(0)
         .min(4);
-    let next = if level > 0 { 0 } else { 4 };
     let mode = snap.kb_mode.unwrap_or(0);
     let left = snap.kb_left.unwrap_or([255, 255, 255]);
     let mid = snap.kb_mid.unwrap_or([255, 255, 255]);
     let right = snap.kb_right.unwrap_or([255, 255, 255]);
+    if kb_asleep(&snap, level) {
+        ec::set_kb_state(level, mode, left, mid, right)?;
+        return Ok(format!("keyboard backlight wake from sleep (level {level})"));
+    }
+    let next = if level > 0 { 0 } else { 4 };
     ec::set_kb_state(next, mode, left, mid, right)?;
     Ok(format!("keyboard backlight {level} -> {next}"))
 }

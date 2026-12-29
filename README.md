@@ -3,6 +3,7 @@
 ## 快捷键
 
 - 已内置 **用户态 CLEVO_EVENT WMI 快捷键监听**（无需移植原厂内核驱动）：电源模式循环、风扇模式、触控板/摄像头开关、键盘背光、显示切换等；亮度/音量/静音等标准键由 Windows 处理。
+- Keyboard backlight hotkey wake-from-sleep: EC sleep leaves the stored level nonzero; the next backlight key (`0x81/0x82/0x8A/0x9E/0x9F`) detects idle time vs. the EC sleep timer and re-applies the stored brightness instead of toggling off or clamping unchanged.
 - 原厂 `HotkeyService/HkeyTray` 可保留用于原厂 OSD/热键，也可退出；本程序的按键监听直接来自固件 WMI 事件。
 
 ## 安装与启动
