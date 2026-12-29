@@ -2262,6 +2262,7 @@ impl App {
         shared: &Shared,
     ) {
         let xtu = &shared.xtu;
+        let oc = &shared.overclock;
         card(ui, |ui| {
             card_header(
                 ui,
