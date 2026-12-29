@@ -64,7 +64,7 @@ pub fn stop() {
     }
 }
 
-fn show_main_window() {
+pub fn show_main_window() {
     unsafe {
         if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("Clevo Control Center")) {
             if !hwnd.0.is_null() {

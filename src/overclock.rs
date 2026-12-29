@@ -9,11 +9,13 @@
 //! * GPU power limit (nvmlDeviceSetPowerManagementLimit)
 //! * GPU clock offsets (nvmlDeviceGetClockOffsets / nvmlDeviceSetClockOffsets)
 //!
-//! On the GTX 1070 Max-Q (driver 582.66) the first two are rejected by the
-//! driver with NVML_ERROR_NOT_SUPPORTED, while the clock-offset interface
-//! works and is exposed through the extra public `*_gpu_clock_offsets`
-//! helpers.  All capability tests are reversible no-ops (write + restore);
-//! unsupported operations return a clear Chinese error instead of faking it.
+//! Re-verified on the GTX 1070 Max-Q with 90 W vBIOS 86.04.80.00.7f and
+//! driver 582.78: clock locking and runtime power-limit changes are still
+//! rejected with NVML_ERROR_NOT_SUPPORTED (the 90 W limit is fixed by vBIOS),
+//! while the P0 clock-offset interface works and is exposed through the extra
+//! public `*_gpu_clock_offsets` helpers.  All capability tests are reversible
+//! no-ops (write + restore); unsupported operations return a clear Chinese
+//! error instead of faking it.
 
 use std::ffi::{c_char, c_void};
 use std::sync::{Mutex, OnceLock};
@@ -43,6 +45,7 @@ pub struct OverclockInfo {
     pub gpu_available: bool,
     pub gpu_name: Option<String>,
     pub gpu_driver: Option<String>,
+    pub gpu_vbios: Option<String>,
     pub gpu_locked_core_mhz: Option<u32>,
     pub gpu_locked_mem_mhz: Option<u32>,
     pub gpu_default_core_mhz: Option<u32>,
@@ -83,6 +86,7 @@ type FnGetCount = unsafe extern "system" fn(*mut u32) -> i32;
 type FnGetHandle = unsafe extern "system" fn(u32, *mut *mut c_void) -> i32;
 type FnGetName = unsafe extern "system" fn(*mut c_void, *mut c_char, u32) -> i32;
 type FnGetDriver = unsafe extern "system" fn(*mut c_char, u32) -> i32;
+type FnGetVbios = unsafe extern "system" fn(*mut c_void, *mut c_char, u32) -> i32;
 type FnGetClock = unsafe extern "system" fn(*mut c_void, i32, *mut u32) -> i32;
 type FnGetPower = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
 type FnGetConstraints = unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32) -> i32;
@@ -97,6 +101,7 @@ struct NvmlApi {
     get_handle: FnGetHandle,
     get_name: FnGetName,
     get_driver: FnGetDriver,
+    get_vbios: Option<FnGetVbios>,
     get_max_clock_info: FnGetClock,
     get_default_apps_clock: Option<FnGetClock>,
     get_power_limit: Option<FnGetPower>,
@@ -130,6 +135,7 @@ fn nvml_api() -> Option<&'static NvmlApi> {
             get_handle: nvml_symbol(library, windows::core::s!("nvmlDeviceGetHandleByIndex_v2"))?,
             get_name: nvml_symbol(library, windows::core::s!("nvmlDeviceGetName"))?,
             get_driver: nvml_symbol(library, windows::core::s!("nvmlSystemGetDriverVersion"))?,
+            get_vbios: nvml_symbol(library, windows::core::s!("nvmlDeviceGetVbiosVersion")),
             get_max_clock_info: nvml_symbol(library, windows::core::s!("nvmlDeviceGetMaxClockInfo"))?,
             get_default_apps_clock: nvml_symbol(
                 library,
@@ -546,12 +552,33 @@ pub fn probe() -> OverclockInfo {
     };
     info.gpu_driver = driver;
 
-    let header = match (&info.gpu_name, &info.gpu_driver) {
+    let mut vbios_buf = [0u8; 64];
+    info.gpu_vbios = unsafe {
+        if let Some(get) = api.get_vbios {
+            if get(
+                device,
+                vbios_buf.as_mut_ptr() as *mut c_char,
+                vbios_buf.len() as u32,
+            ) == NVML_SUCCESS
+            {
+                c_string(&vbios_buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let mut header = match (&info.gpu_name, &info.gpu_driver) {
         (Some(n), Some(d)) => format!("NVML 已连接：{}（驱动 {}）", n, d),
         (Some(n), None) => format!("NVML 已连接：{}", n),
         (None, Some(d)) => format!("NVML 已连接（驱动 {}）", d),
         (None, None) => "NVML 已连接".to_string(),
     };
+    if let Some(vbios) = &info.gpu_vbios {
+        header.push_str(&format!("，vBIOS {}", vbios));
+    }
     info.notes.push(header);
 
     if let Some((core, mem)) = applied_lock() {
@@ -641,6 +668,15 @@ pub fn probe() -> OverclockInfo {
         other => format!("GPU 功耗限制不可用：{}", rc_text(other)),
     };
     info.notes.push(power_note);
+    if let (Some(default_w), Some(max_w)) = (
+        info.gpu_default_power_limit_w,
+        info.gpu_max_power_limit_w,
+    ) {
+        info.notes.push(format!(
+            "GPU 当前 vBIOS 默认/上限功耗 {} W / {} W（90 W vBIOS 下由固件固定，驱动仍拒绝运行时改功耗墙与锁频）",
+            default_w, max_w
+        ));
+    }
 
     // Clock offsets (the path that actually works on this laptop GPU).
     match offsets_probe(api, device) {
@@ -676,7 +712,7 @@ pub fn refresh() -> OverclockInfo {
 
 /// Locks the GPU core and memory clocks via NVML locked clocks.  Rejected with
 /// a clear error on GPUs/drivers that do not support locked clocks (such as
-/// this GTX 1070 Max-Q on driver 582.66).
+/// this GTX 1070 Max-Q on driver 582.78 / 90 W vBIOS).
 pub fn apply_gpu_clock_lock(core_mhz: u32, mem_mhz: u32) -> Result<(), String> {
     let (api, device) = require_device()?;
     let ranges = clock_ranges(api, device)
@@ -845,7 +881,7 @@ fn reset_power_inner(
 // --- Extra public API: NVML clock offsets (works on this laptop GPU) --------
 
 /// True when NVML exposes readable/writable P0 clock offsets for both the
-/// graphics core and memory (verified working on GTX 1070 Max-Q / 582.66).
+/// graphics core and memory (re-verified on GTX 1070 Max-Q / 582.78 / 90 W vBIOS).
 pub fn gpu_clock_offsets_supported() -> bool {
     let Ok((api, device)) = require_device() else {
         return false;

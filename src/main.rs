@@ -2195,6 +2195,16 @@ impl App {
                 None => "—".into(),
             };
             kv_row(ui, "NVML 允许范围", &limits_txt, TEXT);
+            kv_row(ui, "vBIOS", oc.gpu_vbios.as_deref().unwrap_or("—"), TEXT);
+            let power_txt = match (
+                oc.gpu_power_limit_w.or(oc.gpu_default_power_limit_w),
+                oc.gpu_max_power_limit_w,
+            ) {
+                (Some(cur), Some(max)) => format!("{cur} W（上限 {max} W）"),
+                (Some(cur), None) => format!("{cur} W"),
+                _ => "—".to_string(),
+            };
+            kv_row(ui, "GPU 功耗限制", &power_txt, TEXT);
             let (sup_txt, sup_col) = if offsets_supported {
                 ("可用（写入需管理员权限）", GOOD)
             } else if oc.notes.is_empty() {
@@ -2494,7 +2504,7 @@ impl App {
             .gpu_power_limit_w
             .or(oc.gpu_default_power_limit_w)
             .map(|w| format!("{w} W"))
-            .unwrap_or_else(|| "默认 80 W".into());
+            .unwrap_or_else(|| "—".into());
         let gpu_sw_txt = match shared.clevo_extras.gpu_switch_supported {
             Some(true) => "固件声明支持（仅只读）",
             Some(false) => "不支持（bit20=0，仅只读）",
@@ -6409,9 +6419,9 @@ impl eframe::App for App {
 }
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -6456,11 +6466,46 @@ fn relaunch_elevated() -> bool {
     }
 }
 
+/// Held for the lifetime of the process; Windows releases the named mutex on exit.
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Returns None when another Clevo Control Center instance already owns the
+/// per-session mutex, so a second launch does not create another tray icon.
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    unsafe {
+        match CreateMutexW(None, false, w!("Local\\ClevoControlCenterSingleInstance")) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(handle);
+                    None
+                } else {
+                    Some(SingleInstanceGuard(handle))
+                }
+            }
+            Err(_) => Some(SingleInstanceGuard(HANDLE::default())),
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     if !is_elevated() {
         relaunch_elevated();
         return Ok(());
     }
+    let Some(_instance_guard) = acquire_single_instance() else {
+        tray::show_main_window();
+        return Ok(());
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1060.0, 780.0])
