@@ -117,7 +117,6 @@ pub struct HardwareInventory {
 pub struct EcSnapshot {
     pub available: bool,
     pub cpu_temp_c: Option<u8>,
-    pub secondary_temp_c: Option<u8>,
     pub cpu_fan_rpm: Option<u32>,
     pub gpu_fan_rpm: Option<u32>,
     pub cpu_fan_duty: Option<u8>,

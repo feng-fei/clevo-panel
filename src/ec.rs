@@ -1604,7 +1604,7 @@ impl<'a> EcCache<'a> {
         let mut addrs: Vec<u8> = vec![0x07, 0x32, 0x33, 0x38];
         addrs.extend(0x52u8..=0x59);
         addrs.extend(0x5Eu8..=0x65);
-        addrs.extend([0xCE, 0xCF, 0xD0, 0xD1, 0xD2, 0xD3, 0xE0, 0xE1, 0xFC]);
+        addrs.extend([0xCE, 0xCF, 0xD0, 0xD1, 0xD2, 0xD3, 0xE0, 0xE1]);
         for addr in addrs {
             let _ = self.read(addr);
         }
@@ -1622,7 +1622,6 @@ impl<'a> EcCache<'a> {
 fn read_ec_snapshot(ec: &Ec) -> Result<EcSnapshot, ()> {
     let mut cache = EcCache::new(ec);
     let cpu_temp = cache.read_valid_temp(0x07);
-    let secondary_temp = cache.read_valid_temp(0xFC);
     let cpu_duty_raw = cache.read(0xCE).ok();
     let gpu_duty_raw = cache.read(0xCF).ok();
     let cpu_tach = match (cache.read(0xD0), cache.read(0xD1)) {
@@ -1650,7 +1649,6 @@ fn read_ec_snapshot(ec: &Ec) -> Result<EcSnapshot, ()> {
     Ok(EcSnapshot {
         available: true,
         cpu_temp_c: cpu_temp,
-        secondary_temp_c: secondary_temp,
         cpu_fan_rpm: cpu_tach.and_then(rpm),
         gpu_fan_rpm: gpu_tach.and_then(rpm),
         cpu_fan_duty: duty(cpu_duty_raw),
