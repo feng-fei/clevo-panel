@@ -8,6 +8,7 @@ mod disk;
 mod ec;
 mod extra;
 mod fingerprint;
+mod gpu_power;
 mod hotkeys;
 mod net;
 mod overclock;
@@ -50,6 +51,7 @@ enum Page {
     Overview,
     Power,
     Tuning,
+    Gpu,
     Cooling,
     Keyboard,
     Display,
@@ -59,10 +61,11 @@ enum Page {
     Diagnostics,
 }
 
-const PAGES: [Page; 10] = [
+const PAGES: [Page; 11] = [
     Page::Overview,
     Page::Power,
     Page::Tuning,
+    Page::Gpu,
     Page::Cooling,
     Page::Keyboard,
     Page::Display,
@@ -78,6 +81,7 @@ impl Page {
             Self::Overview => "总览",
             Self::Power => "电源管理",
             Self::Tuning => "性能调优",
+            Self::Gpu => "显卡调校",
             Self::Cooling => "散热风扇",
             Self::Keyboard => "键盘背光",
             Self::Display => "屏幕与外设",
@@ -92,7 +96,8 @@ impl Page {
         match self {
             Self::Overview => "实时遥测 · 温度与风扇 · 电池与硬件摘要",
             Self::Power => "电源模式 · 电池健康 · 实时功耗",
-            Self::Tuning => "GPU 超频 · Windows 电源模式 · 电源计划",
+            Self::Tuning => "CPU 调校 · Windows 电源模式 · 电源计划",
+            Self::Gpu => "GPU 超频 · 功耗覆盖 (vBIOS) · 温度与功耗",
             Self::Cooling => "风扇模式 · 偏移 · 自定义温控曲线",
             Self::Keyboard => "三分区 RGB · 亮度档位 · 灯效 · 休眠",
             Self::Display => "屏幕亮度 · 设备开关 · 显示面板信息",
@@ -134,6 +139,8 @@ enum Command {
         mem: i32,
     },
     GpuResetOffsets,
+    GpuPowerOverride(u32),
+    GpuPowerOverrideRemove,
     SetWifi(bool),
     SetBluetooth(bool),
     Sleep,
@@ -190,6 +197,8 @@ impl Command {
             } => extra::set_display_mode(width, height, refresh_hz),
             Self::GpuOffsets { core, mem } => overclock::apply_gpu_clock_offsets(core, mem),
             Self::GpuResetOffsets => overclock::reset_gpu_clock_offsets(),
+            Self::GpuPowerOverride(watts) => gpu_power::apply(watts),
+            Self::GpuPowerOverrideRemove => gpu_power::remove(),
             Self::SetWifi(on) => sysctl::set_wifi(on),
             Self::SetBluetooth(on) => sysctl::set_bluetooth(on),
             Self::Sleep => sysctl::sleep_now(),
@@ -235,6 +244,7 @@ struct Shared {
     overclock: overclock::OverclockInfo,
     gpu_offsets: Option<(i32, i32)>,
     gpu_limits: Option<((i32, i32), (i32, i32))>,
+    gpu_power: gpu_power::GpuPowerInfo,
     power_schemes: Vec<extra::PowerScheme>,
     overlay: extra::OverlayState,
     display_modes: Vec<extra::DisplayMode>,
@@ -293,6 +303,8 @@ struct App {
     gpu_core: f32,
     gpu_mem: f32,
     gpu_dirty: bool,
+    gpu_power_watts: u32,
+    gpu_power_dirty: bool,
     selected_mode: Option<(u32, u32, u32)>,
     kb_left: [u8; 3],
     kb_mid: [u8; 3],
@@ -334,6 +346,7 @@ impl App {
                 let overclock_info = overclock::probe();
                 let gpu_offsets = overclock::get_gpu_clock_offsets();
                 let gpu_limits = overclock::gpu_clock_offset_limits();
+                let gpu_power = gpu_power::probe();
                 let power_schemes = extra::power_schemes();
                 let overlay = extra::overlay_state();
                 let display_modes = extra::display_modes();
@@ -346,6 +359,7 @@ impl App {
                     s.overclock = overclock_info;
                     s.gpu_offsets = gpu_offsets;
                     s.gpu_limits = gpu_limits;
+                    s.gpu_power = gpu_power;
                     s.power_schemes = power_schemes;
                     s.overlay = overlay;
                     s.display_modes = display_modes;
@@ -454,6 +468,7 @@ impl App {
                     let disks = disk::probe();
                     let (disk_idle_ac, disk_idle_dc) = disk::idle_timeout();
                     let gpu_offsets = overclock::get_gpu_clock_offsets();
+                    let gpu_power = gpu_power::probe();
                     let refreshed = if ran_command {
                         Some((
                             extra::power_schemes(),
@@ -510,6 +525,7 @@ impl App {
                         s.disk_idle_ac = disk_idle_ac;
                         s.disk_idle_dc = disk_idle_dc;
                         s.gpu_offsets = gpu_offsets;
+                        s.gpu_power = gpu_power;
                         s.xtu = xtu_info;
                         if let Some((schemes, overlay, limits)) = refreshed {
                             s.power_schemes = schemes;
@@ -565,6 +581,8 @@ impl App {
             gpu_core: 0.0,
             gpu_mem: 0.0,
             gpu_dirty: false,
+            gpu_power_watts: 100,
+            gpu_power_dirty: false,
             selected_mode: None,
             kb_left: BLUE,
             kb_mid: BLUE,
@@ -1863,6 +1881,379 @@ impl App {
         ui.add_space(10.0);
     }
 
+    fn page_gpu(
+        &mut self,
+        ui: &mut egui::Ui,
+        pending: bool,
+        tx: &Sender<Command>,
+        shared: &Shared,
+    ) {
+        let oc = &shared.overclock;
+        let (core_min, core_max, mem_min, mem_max) = gpu_offset_ranges(shared.gpu_limits);
+        let offsets_supported = shared.gpu_limits.is_some();
+
+        card(ui, |ui| {
+            card_header(ui, "GPU 频率偏移（超频）", Some("NVML P0 Clock Offsets"), PURPLE);
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("显卡").size(12.0).color(MUTED));
+                ui.label(
+                    egui::RichText::new(oc.gpu_name.as_deref().unwrap_or("—"))
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.label(egui::RichText::new("驱动").size(12.0).color(MUTED));
+                ui.label(
+                    egui::RichText::new(oc.gpu_driver.as_deref().unwrap_or("—"))
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT),
+                );
+            });
+            ui.add_space(4.0);
+            kv_row(
+                ui,
+                "当前已应用偏移",
+                &fmt_offsets(shared.gpu_offsets),
+                if shared.gpu_offsets.is_some() { GOOD } else { MUTED },
+            );
+            let limits_txt = match shared.gpu_limits {
+                Some(((c_lo, c_hi), (m_lo, m_hi))) => format!(
+                    "核心 {c_lo:+}..{c_hi:+} · 显存 {m_lo:+}..{m_hi:+} MHz"
+                ),
+                None => "—".into(),
+            };
+            kv_row(ui, "NVML 允许范围", &limits_txt, TEXT);
+            kv_row(ui, "vBIOS", oc.gpu_vbios.as_deref().unwrap_or("—"), TEXT);
+            let power_txt = match (
+                oc.gpu_power_limit_w.or(oc.gpu_default_power_limit_w),
+                oc.gpu_max_power_limit_w,
+            ) {
+                (Some(cur), Some(max)) => format!("{cur} W（上限 {max} W）"),
+                (Some(cur), None) => format!("{cur} W"),
+                _ => "—".to_string(),
+            };
+            kv_row(ui, "GPU 功耗限制", &power_txt, TEXT);
+            let (sup_txt, sup_col) = if offsets_supported {
+                ("可用（写入需管理员权限）", GOOD)
+            } else if oc.notes.is_empty() {
+                ("正在探测…", MUTED)
+            } else {
+                ("不可用 / 未检测到", WARN)
+            };
+            kv_row(ui, "频率偏移接口", sup_txt, sup_col);
+            ui.add_space(8.0);
+
+            egui::Frame::group(ui.style())
+                .fill(egui::Color32::from_rgb(50, 30, 30))
+                .stroke(egui::Stroke::new(1.0_f32, DANGER))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        dot(ui, DANGER, 8.0);
+                        ui.label(
+                            egui::RichText::new("风险提示")
+                                .size(12.5)
+                                .strong()
+                                .color(DANGER),
+                        );
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("超频仅本次运行有效，重启自动恢复；建议每次 +50 MHz 逐步测试游戏/渲染稳定性，出现花屏/驱动重置立即点“恢复默认”。显存偏移过高更易不稳定。")
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(244, 200, 200)),
+                    );
+                });
+            ui.add_space(8.0);
+
+            ui.spacing_mut().slider_width = (ui.available_width() - 96.0).max(160.0);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "核心偏移  {:+} MHz",
+                        self.gpu_core.round() as i32
+                    ))
+                    .size(13.0)
+                    .strong()
+                    .color(TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "界面范围 {core_min:+}..{core_max:+} MHz"
+                        ))
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                });
+            });
+            let core_resp = ui.add(
+                egui::Slider::new(&mut self.gpu_core, core_min as f32..=core_max as f32)
+                    .step_by(5.0)
+                    .suffix(" MHz"),
+            );
+            if core_resp.changed() {
+                self.gpu_dirty = true;
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "显存偏移  {:+} MHz",
+                        self.gpu_mem.round() as i32
+                    ))
+                    .size(13.0)
+                    .strong()
+                    .color(TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "界面范围 {mem_min:+}..{mem_max:+} MHz"
+                        ))
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                });
+            });
+            let mem_resp = ui.add(
+                egui::Slider::new(&mut self.gpu_mem, mem_min as f32..=mem_max as f32)
+                    .step_by(5.0)
+                    .suffix(" MHz"),
+            );
+            if mem_resp.changed() {
+                self.gpu_dirty = true;
+            }
+            ui.label(
+                egui::RichText::new("NVML 实际范围 -200..+1200 / -2000..+2000 MHz；界面已按 OEM 建议限制为 -200..+700 / -300..+300 MHz。")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            ui.add_space(8.0);
+
+            let cur_core = self.gpu_core.round() as i32;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("核心预设").size(12.0).color(MUTED));
+                for v in [0i32, 50, 100, 200] {
+                    let label = if v == 0 {
+                        "默认 0".to_string()
+                    } else {
+                        format!("+{v}")
+                    };
+                    if chip(ui, &label, cur_core == v).clicked() {
+                        self.gpu_core = v as f32;
+                        self.gpu_dirty = true;
+                    }
+                }
+            });
+            let cur_mem = self.gpu_mem.round() as i32;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("显存预设").size(12.0).color(MUTED));
+                for v in [0i32, 100, 200] {
+                    let label = if v == 0 {
+                        "默认 0".to_string()
+                    } else {
+                        format!("+{v}")
+                    };
+                    if chip(ui, &label, cur_mem == v).clicked() {
+                        self.gpu_mem = v as f32;
+                        self.gpu_dirty = true;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                if primary_button(ui, "应用超频").clicked() && !pending {
+                    let _ = tx.send(Command::GpuOffsets {
+                        core: self.gpu_core.round() as i32,
+                        mem: self.gpu_mem.round() as i32,
+                    });
+                    self.gpu_dirty = false;
+                }
+                if ghost_button(ui, "恢复默认 (0/0)").clicked() && !pending {
+                    let _ = tx.send(Command::GpuResetOffsets);
+                    self.gpu_core = 0.0;
+                    self.gpu_mem = 0.0;
+                    self.gpu_dirty = false;
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "待应用目标：核心 {:+} MHz / 显存 {:+} MHz",
+                        self.gpu_core.round() as i32,
+                        self.gpu_mem.round() as i32
+                    ))
+                    .size(11.5)
+                    .color(if self.gpu_dirty { WARN } else { MUTED }),
+                );
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("接口探测与限制说明")
+                    .size(12.0)
+                    .strong()
+                    .color(MUTED),
+            );
+            if oc.notes.is_empty() {
+                ui.label(
+                    egui::RichText::new("正在探测 GPU 调校接口…")
+                        .size(11.5)
+                        .color(MUTED),
+                );
+            } else {
+                for note in &oc.notes {
+                    ui.label(
+                        egui::RichText::new(format!("· {note}"))
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                }
+            }
+        });
+        ui.add_space(10.0);
+
+        let gp = &shared.gpu_power;
+        let oc = &shared.overclock;
+        card(ui, |ui| {
+            card_header(
+                ui,
+                "GPU 功耗覆盖（vBIOS Override）",
+                Some("驱动注册表 vbios · 重启生效"),
+                ACCENT,
+            );
+            ui.add_space(6.0);
+            let state_txt = if !gp.supported {
+                "未检测到 GTX 1070 驱动注册表键".to_string()
+            } else if gp.override_active {
+                match gp.override_watts {
+                    Some(w) => format!("已写入 {w} W 覆盖（不写 EEPROM）"),
+                    None => "已写入自定义/未知覆盖".to_string(),
+                }
+            } else {
+                "未启用（EEPROM 官方 90W 兜底）".to_string()
+            };
+            kv_row(
+                ui,
+                "覆盖状态",
+                &state_txt,
+                if gp.override_active { GOOD } else { MUTED },
+            );
+            let cur_limit = oc.gpu_power_limit_w.or(oc.gpu_default_power_limit_w);
+            let cur_txt = match cur_limit {
+                Some(w) => format!("{w} W"),
+                None => "—".to_string(),
+            };
+            kv_row(ui, "当前驱动功耗上限", &cur_txt, TEXT);
+            kv_row(ui, "运行 vBIOS", oc.gpu_vbios.as_deref().unwrap_or("—"), TEXT);
+            if let Some(len) = gp.override_len {
+                kv_row(ui, "覆盖镜像大小", &format!("{len} 字节"), MUTED);
+            }
+            if gp.override_active {
+                if let (Some(w), Some(cur)) = (gp.override_watts, cur_limit) {
+                    if w != cur {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "已写入 {w}W 覆盖，但当前驱动仍按 {cur}W 运行：请重启 Windows 后生效。"
+                            ))
+                            .size(12.0)
+                            .strong()
+                            .color(WARN),
+                        );
+                    } else {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!("{w}W 覆盖已生效。"))
+                                .size(12.0)
+                                .strong()
+                                .color(GOOD),
+                        );
+                    }
+                }
+            } else if let Some(cur) = cur_limit {
+                if cur != 90 {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "覆盖已移除，当前驱动仍按 {cur}W 运行：请重启 Windows 回到 EEPROM 90W 兜底。"
+                        ))
+                        .size(12.0)
+                        .strong()
+                        .color(WARN),
+                    );
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("TDP 档位").size(12.0).color(MUTED));
+                for w in gpu_power::WATTS {
+                    let active = self.gpu_power_watts == w;
+                    if chip(ui, &format!("{w}W"), active).clicked() {
+                        self.gpu_power_watts = w;
+                        self.gpu_power_dirty = true;
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new("60–75W 降温/安静档 · 80–100W 日常均衡档 · 105W+ 性能档（更热，150W 适配器余量小）")
+                    .size(11.5)
+                    .color(MUTED),
+            );
+            ui.label(
+                egui::RichText::new("建议：太热时切 60/70W；日常用 90 或 100W；105W 以上先确认散热和电源适配器。")
+                    .size(11.5)
+                    .color(MUTED),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if primary_button(ui, &format!("应用 {}W 覆盖（重启生效）", self.gpu_power_watts)).clicked()
+                    && !pending
+                    && gp.supported
+                {
+                    let _ = tx.send(Command::GpuPowerOverride(self.gpu_power_watts));
+                    self.gpu_power_dirty = false;
+                }
+                if ghost_button(ui, "移除覆盖（回 90W EEPROM）").clicked() && !pending && gp.supported {
+                    let _ = tx.send(Command::GpuPowerOverrideRemove);
+                    self.gpu_power_dirty = false;
+                }
+                if !self.elevated {
+                    ui.label(egui::RichText::new("需要管理员权限").size(11.5).color(WARN));
+                }
+            });
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style())
+                .fill(egui::Color32::from_rgb(48, 40, 24))
+                .stroke(egui::Stroke::new(1.0_f32, WARN))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new("说明：功耗覆盖只在 Windows 驱动加载时生效，不改写显卡 EEPROM；官方 90W ROM 保留为安全兜底。重启 Windows 后切换；请勿同时运行 Afterburner / mVolt 的曲线锁。")
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(246, 226, 190)),
+                    );
+                });
+            for note in &gp.notes {
+                ui.label(
+                    egui::RichText::new(format!("· {note}"))
+                        .size(11.5)
+                        .color(MUTED),
+                );
+            }
+        });
+        ui.add_space(10.0);
+    }
+
     fn page_tuning(
         &mut self,
         ui: &mut egui::Ui,
@@ -2226,238 +2617,6 @@ impl App {
                             });
                         });
                     });
-            }
-        });
-        ui.add_space(10.0);
-
-        let oc = &shared.overclock;
-        let (core_min, core_max, mem_min, mem_max) = gpu_offset_ranges(shared.gpu_limits);
-        let offsets_supported = shared.gpu_limits.is_some();
-
-        card(ui, |ui| {
-            card_header(ui, "GPU 频率偏移（超频）", Some("NVML P0 Clock Offsets"), PURPLE);
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("显卡").size(12.0).color(MUTED));
-                ui.label(
-                    egui::RichText::new(oc.gpu_name.as_deref().unwrap_or("—"))
-                        .size(13.0)
-                        .strong()
-                        .color(TEXT),
-                );
-                ui.label(egui::RichText::new("驱动").size(12.0).color(MUTED));
-                ui.label(
-                    egui::RichText::new(oc.gpu_driver.as_deref().unwrap_or("—"))
-                        .size(13.0)
-                        .strong()
-                        .color(TEXT),
-                );
-            });
-            ui.add_space(4.0);
-            kv_row(
-                ui,
-                "当前已应用偏移",
-                &fmt_offsets(shared.gpu_offsets),
-                if shared.gpu_offsets.is_some() { GOOD } else { MUTED },
-            );
-            let limits_txt = match shared.gpu_limits {
-                Some(((c_lo, c_hi), (m_lo, m_hi))) => format!(
-                    "核心 {c_lo:+}..{c_hi:+} · 显存 {m_lo:+}..{m_hi:+} MHz"
-                ),
-                None => "—".into(),
-            };
-            kv_row(ui, "NVML 允许范围", &limits_txt, TEXT);
-            kv_row(ui, "vBIOS", oc.gpu_vbios.as_deref().unwrap_or("—"), TEXT);
-            let power_txt = match (
-                oc.gpu_power_limit_w.or(oc.gpu_default_power_limit_w),
-                oc.gpu_max_power_limit_w,
-            ) {
-                (Some(cur), Some(max)) => format!("{cur} W（上限 {max} W）"),
-                (Some(cur), None) => format!("{cur} W"),
-                _ => "—".to_string(),
-            };
-            kv_row(ui, "GPU 功耗限制", &power_txt, TEXT);
-            let (sup_txt, sup_col) = if offsets_supported {
-                ("可用（写入需管理员权限）", GOOD)
-            } else if oc.notes.is_empty() {
-                ("正在探测…", MUTED)
-            } else {
-                ("不可用 / 未检测到", WARN)
-            };
-            kv_row(ui, "频率偏移接口", sup_txt, sup_col);
-            ui.add_space(8.0);
-
-            egui::Frame::group(ui.style())
-                .fill(egui::Color32::from_rgb(50, 30, 30))
-                .stroke(egui::Stroke::new(1.0_f32, DANGER))
-                .corner_radius(10)
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        dot(ui, DANGER, 8.0);
-                        ui.label(
-                            egui::RichText::new("风险提示")
-                                .size(12.5)
-                                .strong()
-                                .color(DANGER),
-                        );
-                    });
-                    ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new("超频仅本次运行有效，重启自动恢复；建议每次 +50 MHz 逐步测试游戏/渲染稳定性，出现花屏/驱动重置立即点“恢复默认”。显存偏移过高更易不稳定。")
-                            .size(12.0)
-                            .color(egui::Color32::from_rgb(244, 200, 200)),
-                    );
-                });
-            ui.add_space(8.0);
-
-            ui.spacing_mut().slider_width = (ui.available_width() - 96.0).max(160.0);
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "核心偏移  {:+} MHz",
-                        self.gpu_core.round() as i32
-                    ))
-                    .size(13.0)
-                    .strong()
-                    .color(TEXT),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "界面范围 {core_min:+}..{core_max:+} MHz"
-                        ))
-                        .size(11.0)
-                        .color(MUTED),
-                    );
-                });
-            });
-            let core_resp = ui.add(
-                egui::Slider::new(&mut self.gpu_core, core_min as f32..=core_max as f32)
-                    .step_by(5.0)
-                    .suffix(" MHz"),
-            );
-            if core_resp.changed() {
-                self.gpu_dirty = true;
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "显存偏移  {:+} MHz",
-                        self.gpu_mem.round() as i32
-                    ))
-                    .size(13.0)
-                    .strong()
-                    .color(TEXT),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "界面范围 {mem_min:+}..{mem_max:+} MHz"
-                        ))
-                        .size(11.0)
-                        .color(MUTED),
-                    );
-                });
-            });
-            let mem_resp = ui.add(
-                egui::Slider::new(&mut self.gpu_mem, mem_min as f32..=mem_max as f32)
-                    .step_by(5.0)
-                    .suffix(" MHz"),
-            );
-            if mem_resp.changed() {
-                self.gpu_dirty = true;
-            }
-            ui.label(
-                egui::RichText::new("NVML 实际范围 -200..+1200 / -2000..+2000 MHz；界面已按 OEM 建议限制为 -200..+700 / -300..+300 MHz。")
-                    .size(11.0)
-                    .color(MUTED),
-            );
-            ui.add_space(8.0);
-
-            let cur_core = self.gpu_core.round() as i32;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("核心预设").size(12.0).color(MUTED));
-                for v in [0i32, 50, 100, 200] {
-                    let label = if v == 0 {
-                        "默认 0".to_string()
-                    } else {
-                        format!("+{v}")
-                    };
-                    if chip(ui, &label, cur_core == v).clicked() {
-                        self.gpu_core = v as f32;
-                        self.gpu_dirty = true;
-                    }
-                }
-            });
-            let cur_mem = self.gpu_mem.round() as i32;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("显存预设").size(12.0).color(MUTED));
-                for v in [0i32, 100, 200] {
-                    let label = if v == 0 {
-                        "默认 0".to_string()
-                    } else {
-                        format!("+{v}")
-                    };
-                    if chip(ui, &label, cur_mem == v).clicked() {
-                        self.gpu_mem = v as f32;
-                        self.gpu_dirty = true;
-                    }
-                }
-            });
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                if primary_button(ui, "应用超频").clicked() && !pending {
-                    let _ = tx.send(Command::GpuOffsets {
-                        core: self.gpu_core.round() as i32,
-                        mem: self.gpu_mem.round() as i32,
-                    });
-                    self.gpu_dirty = false;
-                }
-                if ghost_button(ui, "恢复默认 (0/0)").clicked() && !pending {
-                    let _ = tx.send(Command::GpuResetOffsets);
-                    self.gpu_core = 0.0;
-                    self.gpu_mem = 0.0;
-                    self.gpu_dirty = false;
-                }
-                ui.label(
-                    egui::RichText::new(format!(
-                        "待应用目标：核心 {:+} MHz / 显存 {:+} MHz",
-                        self.gpu_core.round() as i32,
-                        self.gpu_mem.round() as i32
-                    ))
-                    .size(11.5)
-                    .color(if self.gpu_dirty { WARN } else { MUTED }),
-                );
-            });
-
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("接口探测与限制说明")
-                    .size(12.0)
-                    .strong()
-                    .color(MUTED),
-            );
-            if oc.notes.is_empty() {
-                ui.label(
-                    egui::RichText::new("正在探测 GPU 调校接口…")
-                        .size(11.5)
-                        .color(MUTED),
-                );
-            } else {
-                for note in &oc.notes {
-                    ui.label(
-                        egui::RichText::new(format!("· {note}"))
-                            .size(11.5)
-                            .color(MUTED),
-                    );
-                }
             }
         });
         ui.add_space(10.0);
@@ -6603,6 +6762,11 @@ impl eframe::App for App {
                 }
             }
         }
+        if !self.gpu_power_dirty && !pending {
+            if let Some(w) = view.gpu_power.override_watts {
+                self.gpu_power_watts = w;
+            }
+        }
         if !self.gpu_dirty && !pending {
             if let Some((core, mem)) = view.gpu_offsets {
                 let (core_min, core_max, mem_min, mem_max) = gpu_offset_ranges(view.gpu_limits);
@@ -6727,6 +6891,7 @@ impl eframe::App for App {
                         Page::Overview => self.page_overview(ui, &snapshot, &view),
                         Page::Power => self.page_power(ui, &snapshot, pending, &tx, &view),
                         Page::Tuning => self.page_tuning(ui, pending, &tx, &view),
+                        Page::Gpu => self.page_gpu(ui, pending, &tx, &view),
                         Page::Cooling => self.page_cooling(ui, &snapshot, pending, &tx),
                         Page::Keyboard => self.page_keyboard(ui, &snapshot, pending, &tx),
                         Page::Display => self.page_display(ui, &snapshot, pending, &tx, &view),
