@@ -25,7 +25,9 @@ use std::fmt::Write as _;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use types::{DiskInfo, EcFanMode, EcPowerMode, EcSnapshot, FanCurve, FanPoint, FanTable};
+use types::{
+    DiskInfo, EcFanMode, EcPowerMode, EcSnapshot, FanCurve, FanPoint, FanTable, MemoryModule,
+};
 
 const BG: egui::Color32 = egui::Color32::from_rgb(11, 15, 22);
 const SIDEBAR: egui::Color32 = egui::Color32::from_rgb(14, 20, 30);
@@ -760,6 +762,52 @@ fn gpu_temp_color(t: Option<u32>) -> egui::Color32 {
         Some(_) => TEXT,
         None => MUTED,
     }
+}
+
+fn ram_speed_voltage_text(mem: &[MemoryModule]) -> String {
+    let mut mts: Vec<u32> = mem
+        .iter()
+        .map(|m| {
+            if m.configured_mts > 0 {
+                m.configured_mts
+            } else {
+                m.speed_mts
+            }
+        })
+        .filter(|&v| v > 0)
+        .collect();
+    mts.sort_unstable();
+    mts.dedup();
+    let mut mv: Vec<u32> = mem
+        .iter()
+        .map(|m| m.configured_voltage_mv)
+        .filter(|&v| v > 0)
+        .collect();
+    mv.sort_unstable();
+    mv.dedup();
+    let sp = if mts.is_empty() {
+        "—".to_string()
+    } else {
+        format!(
+            "{} MT/s",
+            mts.iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("/")
+        )
+    };
+    let volt = if mv.is_empty() {
+        "—".to_string()
+    } else {
+        format!(
+            "{} V",
+            mv.iter()
+                .map(|v| format!("{:.2}", *v as f32 / 1000.0))
+                .collect::<Vec<_>>()
+                .join("/")
+        )
+    };
+    format!("{sp} · {volt}")
 }
 
 fn disk_temp_color(t: Option<u16>) -> egui::Color32 {
@@ -1655,6 +1703,12 @@ impl App {
                     s.mem_used_pct.unwrap_or(0) as f32 / 100.0,
                     PURPLE,
                     5.0,
+                );
+                kv_row(
+                    c,
+                    "内存频率 / 电压",
+                    &ram_speed_voltage_text(&s.inventory.memory),
+                    TEXT,
                 );
                 let disk_txt = if shared.disks.is_empty() {
                     "—".to_string()
@@ -5022,7 +5076,7 @@ impl App {
                         .size(12.0)
                         .color(MUTED),
                     );
-                    let spd = match (m.speed_mts, m.configured_mts) {
+                    let mut spd = match (m.speed_mts, m.configured_mts) {
                         (a, b) if a > 0 && b > 0 => {
                             format!("标称 {a} MT/s  ·  运行 {b} MT/s")
                         }
@@ -5030,6 +5084,9 @@ impl App {
                         (_, b) if b > 0 => format!("运行 {b} MT/s"),
                         _ => "频率 —".into(),
                     };
+                    if m.configured_voltage_mv > 0 {
+                        let _ = write!(spd, "  ·  电压 {:.2} V", m.configured_voltage_mv as f32 / 1000.0);
+                    }
                     ui.label(egui::RichText::new(spd).size(12.0).color(MUTED));
                 });
                 ui.add_space(6.0);
@@ -6451,13 +6508,14 @@ fn build_report(s: &EcSnapshot, elevated: bool, pending: bool, shared: &Shared) 
     for m in &s.inventory.memory {
         let _ = writeln!(
             out,
-            "内存: {} | {} {} | {} GB | {} MT/s (运行 {} MT/s)",
+            "内存: {} | {} {} | {} GB | {} MT/s (运行 {} MT/s, 电压 {} mV)",
             clean_field(&m.locator),
             clean_field(&m.manufacturer),
             clean_field(&m.part_number),
             m.capacity_gb,
             m.speed_mts,
-            m.configured_mts
+            m.configured_mts,
+            m.configured_voltage_mv
         );
     }
     for g in &s.inventory.gpus {
