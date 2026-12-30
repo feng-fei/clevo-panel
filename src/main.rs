@@ -1689,50 +1689,17 @@ impl App {
                     ACCENT,
                     5.0,
                 );
-                c.add_space(6.0);
-                let mem_txt = match (s.mem_used_pct, s.mem_total_mb) {
-                    (Some(u), Some(t)) => format!("{u}% · {:.1} GB", t as f32 / 1024.0),
-                    (Some(u), None) => format!("{u}%"),
-                    (None, Some(t)) => format!("— · {:.1} GB", t as f32 / 1024.0),
-                    (None, None) => "—".into(),
-                };
-                kv_row(c, "内存", &mem_txt, TEXT);
-                c.add_space(3.0);
-                progress(
-                    c,
-                    s.mem_used_pct.unwrap_or(0) as f32 / 100.0,
-                    PURPLE,
-                    5.0,
-                );
-                kv_row(
-                    c,
-                    "内存频率 / 电压",
-                    &ram_speed_voltage_text(&s.inventory.memory),
-                    TEXT,
-                );
-                let disk_txt = if shared.disks.is_empty() {
-                    "—".to_string()
-                } else {
-                    shared
-                        .disks
-                        .iter()
-                        .map(|d| {
-                            let t = d
-                                .temperature_c
-                                .map(|v| format!("{v} °C"))
-                                .unwrap_or_else(|| "—".into());
-                            format!("{} {}", clean_field(&d.bus), t)
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                };
-                kv_row(c, "磁盘温度", &disk_txt, TEXT);
 
                 let c = &mut cols[1];
                 c.label(egui::RichText::new("GPU").size(12.0).strong().color(PURPLE));
                 kv_row(c, "核心频率", &fmt_u(s.gpu_freq_mhz, " MHz"), TEXT);
                 kv_row(c, "显存频率", &fmt_u(s.gpu_mem_freq_mhz, " MHz"), TEXT);
-                kv_row(c, "功率", &fmt_f(s.gpu_power_w, 1, " W"), TEXT);
+                let gpu_power_volt = format!(
+                    "{} / {}",
+                    fmt_f(s.gpu_power_w, 1, " W"),
+                    fmt_f(s.gpu_voltage_v, 2, " V")
+                );
+                kv_row(c, "功率 / 电压", &gpu_power_volt, TEXT);
                 let gpu_tu = match s.gpu_temp_c {
                     Some(t) => format!("{t} °C"),
                     None => "—".into(),
@@ -1750,8 +1717,52 @@ impl App {
                     PURPLE,
                     5.0,
                 );
-                c.add_space(6.0);
-                kv_row(c, "电压", &fmt_f(s.gpu_voltage_v, 2, " V"), TEXT);
+            });
+        });
+        ui.add_space(10.0);
+
+        card(ui, |ui| {
+            card_header(ui, "内存与存储", Some("容量 · 频率 · 电压 · 温度"), PURPLE);
+            ui.add_space(6.0);
+            let mem_txt = match (s.mem_used_pct, s.mem_total_mb) {
+                (Some(u), Some(t)) => format!("{u}% · {:.1} GB", t as f32 / 1024.0),
+                (Some(u), None) => format!("{u}%"),
+                (None, Some(t)) => format!("— · {:.1} GB", t as f32 / 1024.0),
+                (None, None) => "—".into(),
+            };
+            let ram_hw = ram_speed_voltage_text(&s.inventory.memory);
+            let disk_txt = if shared.disks.is_empty() {
+                "—".to_string()
+            } else {
+                shared
+                    .disks
+                    .iter()
+                    .map(|d| {
+                        let t = d
+                            .temperature_c
+                            .map(|v| format!("{v} °C"))
+                            .unwrap_or_else(|| "—".into());
+                        format!("{} {}", clean_field(&d.bus), t)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("内存").size(12.0).color(MUTED));
+                ui.label(
+                    egui::RichText::new(format!("{mem_txt}  ·  {ram_hw}"))
+                        .size(13.5)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.add_space(22.0);
+                ui.label(egui::RichText::new("磁盘").size(12.0).color(MUTED));
+                ui.label(
+                    egui::RichText::new(disk_txt)
+                        .size(13.5)
+                        .strong()
+                        .color(TEXT),
+                );
             });
         });
         ui.add_space(10.0);
