@@ -67,6 +67,7 @@ pub struct MemoryModule {
     pub capacity_gb: u32,
     pub speed_mts: u32,
     pub configured_mts: u32,
+    pub configured_voltage_mv: u32,
 }
 
 /// One display adapter from WMI Win32_VideoController.

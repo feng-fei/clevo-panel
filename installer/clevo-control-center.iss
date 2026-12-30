@@ -1,5 +1,5 @@
 ﻿#define MyAppName "Clevo Control Center"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.3.1"
 #define MyAppPublisher "feng-fei"
 #define MyAppExeName "ClevoControlCenter.exe"
 

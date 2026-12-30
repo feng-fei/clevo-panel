@@ -896,7 +896,7 @@ fn collect_inventory() -> HardwareInventory {
         }
         if let Ok(rows) = enumerate_wmi(
             services,
-            "SELECT DeviceLocator, Manufacturer, PartNumber, Capacity, Speed, ConfiguredClockSpeed FROM Win32_PhysicalMemory",
+            "SELECT DeviceLocator, Manufacturer, PartNumber, Capacity, Speed, ConfiguredClockSpeed, ConfiguredVoltage FROM Win32_PhysicalMemory",
         ) {
             for row in &rows {
                 let capacity_bytes = wmi_u64(row, "Capacity").unwrap_or(0);
@@ -913,6 +913,7 @@ fn collect_inventory() -> HardwareInventory {
                     capacity_gb: (capacity_bytes / 1_073_741_824).min(u32::MAX as u64) as u32,
                     speed_mts: wmi_u32(row, "Speed").unwrap_or(0),
                     configured_mts: wmi_u32(row, "ConfiguredClockSpeed").unwrap_or(0),
+                    configured_voltage_mv: wmi_u32(row, "ConfiguredVoltage").unwrap_or(0),
                 });
             }
         }
@@ -1518,6 +1519,86 @@ fn nvml_api() -> Option<&'static NvmlApi> {
     .as_ref()
 }
 
+// --- NVAPI private Pascal core-voltage query --------------------------------
+
+type NvapiQueryInterface = unsafe extern "system" fn(u32) -> *const c_void;
+type NvapiStatusFn = unsafe extern "system" fn() -> i32;
+type NvapiEnumPhysicalGpus =
+    unsafe extern "system" fn(*mut *mut c_void, *mut u32) -> i32;
+type NvapiGetCurrentVoltage =
+    unsafe extern "system" fn(*mut c_void, *mut NvapiVoltageStatus) -> i32;
+
+/// NVAPI private structure used by NvAPI_GPU_GetCurrentVoltage (Pascal only).
+/// 76 bytes: version/flags + 8 reserved u32 + voltage in microvolts + 8 tail u32.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvapiVoltageStatus {
+    version: u32,
+    flags: u32,
+    reserved: [u32; 8],
+    value_uv: u32,
+    tail: [u32; 8],
+}
+const _: () = assert!(std::mem::size_of::<NvapiVoltageStatus>() == 76);
+
+struct NvapiVoltage {
+    get_voltage: NvapiGetCurrentVoltage,
+    handle: usize,
+}
+
+fn nvapi_voltage_api() -> Option<&'static NvapiVoltage> {
+    static API: OnceLock<Option<NvapiVoltage>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let library = LoadLibraryW(w!("nvapi64.dll")).ok()?;
+        let query: NvapiQueryInterface =
+            nvml_symbol(library, windows::core::s!("nvapi_QueryInterface"))?;
+        let init_ptr = query(0x0150_E828); // NvAPI_Initialize
+        if init_ptr.is_null() {
+            return None;
+        }
+        let init: NvapiStatusFn = std::mem::transmute(init_ptr);
+        if init() != 0 {
+            return None;
+        }
+        let enum_ptr = query(0xE5AC_921F); // NvAPI_EnumPhysicalGPUs
+        if enum_ptr.is_null() {
+            return None;
+        }
+        let enum_gpus: NvapiEnumPhysicalGpus = std::mem::transmute(enum_ptr);
+        let mut handles = [std::ptr::null_mut::<c_void>(); 64];
+        let mut count: u32 = 0;
+        if enum_gpus(handles.as_mut_ptr(), &mut count) != 0
+            || count == 0
+            || handles[0].is_null()
+        {
+            return None;
+        }
+        let get_ptr = query(0x465F_9BCF); // NvAPI_GPU_GetCurrentVoltage (Pascal)
+        if get_ptr.is_null() {
+            return None;
+        }
+        let get_voltage: NvapiGetCurrentVoltage = std::mem::transmute(get_ptr);
+        Some(NvapiVoltage {
+            get_voltage,
+            handle: handles[0] as usize,
+        })
+    })
+    .as_ref()
+}
+
+fn nvapi_gpu_voltage_v() -> Option<f32> {
+    let api = nvapi_voltage_api()?;
+    let mut status = NvapiVoltageStatus {
+        version: (1 << 16) | std::mem::size_of::<NvapiVoltageStatus>() as u32,
+        ..NvapiVoltageStatus::default()
+    };
+    let rc = unsafe { (api.get_voltage)(api.handle as *mut c_void, &mut status) };
+    if rc != 0 || status.value_uv == 0 || status.value_uv > 3_000_000 {
+        return None;
+    }
+    Some(status.value_uv as f32 / 1_000_000.0)
+}
+
 fn gpu_status() -> (Option<u32>, Option<u32>, Option<u32>, Option<f32>, Option<u32>, Option<f32>) {
     let Some(api) = nvml_api() else {
         return (None, None, None, None, None, None);
@@ -1538,7 +1619,8 @@ fn gpu_status() -> (Option<u32>, Option<u32>, Option<u32>, Option<f32>, Option<u
             .then_some(milliwatts as f32 / 1000.0);
         let mut utilization = NvmlUtilization { gpu: 0, memory: 0 };
         let util = ((api.get_util)(device, &mut utilization) == 0).then_some(utilization.gpu);
-        (temp, freq, mem_freq, power, util, None)
+        let voltage = nvapi_gpu_voltage_v();
+        (temp, freq, mem_freq, power, util, voltage)
     }
 }
 

@@ -408,6 +408,74 @@ pub fn remove() -> Result<(), String> {
     Ok(())
 }
 
+fn find_gpu_instance_id() -> Result<String, String> {
+    let pci_path = "SYSTEM\\CurrentControlSet\\Enum\\PCI";
+    let h = open_key(pci_path, KEY_READ)
+        .map_err(|rc| format!("无法打开 PCI 设备枚举键（错误 {rc}）"))?;
+    let hwids = enum_subkeys(h);
+    close_key(h);
+    for hwid in hwids {
+        if hwid.to_lowercase().contains(MATCH_ID) {
+            let path = format!("{pci_path}\\{hwid}");
+            let hh = open_key(&path, KEY_READ)
+                .map_err(|rc| format!("打开 {hwid} 失败（错误 {rc}）"))?;
+            let insts = enum_subkeys(hh);
+            close_key(hh);
+            if let Some(inst) = insts.into_iter().next() {
+                return Ok(format!("PCI\\{hwid}\\{inst}"));
+            }
+        }
+    }
+    Err("未找到 GTX 1070 Max-Q 的 PnP 设备实例".into())
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+}
+
+/// Restart the discrete GPU device node (Disable + Enable).
+/// Fixes the Pascal Optimus post-boot / post-sleep stuck-P0 idle state (~32 W, memory 4006 MHz).
+pub fn reset_gpu_device() -> Result<(), String> {
+    let instance = find_gpu_instance_id()?;
+    unsafe {
+        let module = LoadLibraryW(wide("cfgmgr32.dll").as_ptr());
+        if module.is_null() {
+            return Err("无法加载 cfgmgr32.dll".into());
+        }
+        let locate_ptr = GetProcAddress(module, b"CM_Locate_DevNodeW\0".as_ptr());
+        let disable_ptr = GetProcAddress(module, b"CM_Disable_DevNode\0".as_ptr());
+        let enable_ptr = GetProcAddress(module, b"CM_Enable_DevNode\0".as_ptr());
+        if locate_ptr.is_null() || disable_ptr.is_null() || enable_ptr.is_null() {
+            return Err("cfgmgr32 接口不完整".into());
+        }
+        let locate: unsafe extern "system" fn(*mut u32, *const u16, u32) -> u32 =
+            std::mem::transmute(locate_ptr);
+        let disable: unsafe extern "system" fn(u32, u32) -> u32 = std::mem::transmute(disable_ptr);
+        let enable: unsafe extern "system" fn(u32, u32) -> u32 = std::mem::transmute(enable_ptr);
+
+        let w = wide(&instance);
+        let mut devinst: u32 = 0;
+        // CM_LOCATE_DEVNODE_NORMAL = 0 (present devices only)
+        let rc = locate(&mut devinst, w.as_ptr(), 0);
+        if rc != 0 {
+            return Err(format!("定位 GPU 设备失败（CR={rc}）"));
+        }
+        let rc = disable(devinst, 0);
+        if rc != 0 {
+            return Err(format!("禁用 GPU 设备失败（CR={rc}，需要管理员权限）"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let rc = enable(devinst, 0);
+        if rc != 0 {
+            return Err(format!("重新启用 GPU 设备失败（CR={rc}）"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

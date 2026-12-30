@@ -141,6 +141,7 @@ enum Command {
     GpuResetOffsets,
     GpuPowerOverride(u32),
     GpuPowerOverrideRemove,
+    ResetGpuDevice,
     SetWifi(bool),
     SetBluetooth(bool),
     Sleep,
@@ -199,6 +200,7 @@ impl Command {
             Self::GpuResetOffsets => overclock::reset_gpu_clock_offsets(),
             Self::GpuPowerOverride(watts) => gpu_power::apply(watts),
             Self::GpuPowerOverrideRemove => gpu_power::remove(),
+            Self::ResetGpuDevice => gpu_power::reset_gpu_device(),
             Self::SetWifi(on) => sysctl::set_wifi(on),
             Self::SetBluetooth(on) => sysctl::set_bluetooth(on),
             Self::Sleep => sysctl::sleep_now(),
@@ -1531,7 +1533,7 @@ impl App {
         });
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.label(
-                egui::RichText::new("v0.2 · PawnIO + CLEVO WMI")
+                egui::RichText::new("v0.3.1 · PawnIO + CLEVO WMI")
                     .size(11.0)
                     .color(MUTED),
             );
@@ -1888,6 +1890,46 @@ impl App {
         tx: &Sender<Command>,
         shared: &Shared,
     ) {
+        let gpu_stuck_p0 = shared.snapshot.gpu_power_w.unwrap_or(0.0) > 20.0
+            && shared.snapshot.gpu_util_pct.unwrap_or(0) <= 5
+            && shared.snapshot.gpu_mem_freq_mhz.unwrap_or(0) >= 3500;
+        if gpu_stuck_p0 {
+            let pwr = shared.snapshot.gpu_power_w.unwrap_or(0.0);
+            let mem = shared.snapshot.gpu_mem_freq_mhz.unwrap_or(0);
+            let core = shared.snapshot.gpu_freq_mhz.unwrap_or(0);
+            card(ui, |ui| {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(52, 32, 32))
+                    .stroke(egui::Stroke::new(1.0_f32, DANGER))
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            dot(ui, DANGER, 8.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "检测到 GPU 待机功耗异常：{pwr:.1} W（P0 卡住，显存 {mem} MHz，核心 {core} MHz）"
+                                ))
+                                .size(13.0)
+                                .strong()
+                                .color(DANGER),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Pascal Optimus 驱动在开机/睡眠唤醒后偶发停在 P0（显存锁 4006MHz），待机约 32W。点右侧按钮只重启独显设备即可恢复 P8/6W，无需重启 Windows。")
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(246, 214, 214)),
+                        );
+                        ui.add_space(6.0);
+                        if primary_button(ui, "重启独显设备修复").clicked() && !pending {
+                            let _ = tx.send(Command::ResetGpuDevice);
+                        }
+                    });
+            });
+            ui.add_space(10.0);
+        }
         let oc = &shared.overclock;
         let (core_min, core_max, mem_min, mem_max) = gpu_offset_ranges(shared.gpu_limits);
         let offsets_supported = shared.gpu_limits.is_some();
@@ -5950,7 +5992,7 @@ impl App {
 fn build_report(s: &EcSnapshot, elevated: bool, pending: bool, shared: &Shared) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "===== Clevo Control Center 诊断报告 =====");
-    let _ = writeln!(out, "版本: v0.2 · PawnIO + CLEVO WMI");
+    let _ = writeln!(out, "版本: v0.3.1 · PawnIO + CLEVO WMI");
     let _ = writeln!(out, "管理员权限: {}", if elevated { "是" } else { "否" });
     let _ = writeln!(out, "EC / PawnIO: {}", if s.available { "已连接" } else { "不可用" });
     let _ = writeln!(out, "命令应用状态: {}", if pending { "正在应用" } else { "空闲" });
