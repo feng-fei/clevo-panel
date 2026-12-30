@@ -29,21 +29,21 @@ use types::{
     DiskInfo, EcFanMode, EcPowerMode, EcSnapshot, FanCurve, FanPoint, FanTable, MemoryModule,
 };
 
-const BG: egui::Color32 = egui::Color32::from_rgb(11, 15, 22);
-const SIDEBAR: egui::Color32 = egui::Color32::from_rgb(14, 20, 30);
-const CARD: egui::Color32 = egui::Color32::from_rgb(21, 29, 42);
-const CARD_SOFT: egui::Color32 = egui::Color32::from_rgb(26, 36, 52);
-const STROKE: egui::Color32 = egui::Color32::from_rgb(38, 52, 73);
-const TEXT: egui::Color32 = egui::Color32::from_rgb(231, 237, 246);
-const MUTED: egui::Color32 = egui::Color32::from_rgb(143, 160, 184);
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(76, 154, 255);
-const ACCENT_DIM: egui::Color32 = egui::Color32::from_rgb(43, 95, 168);
-const GOOD: egui::Color32 = egui::Color32::from_rgb(82, 201, 138);
-const WARN: egui::Color32 = egui::Color32::from_rgb(240, 173, 78);
-const DANGER: egui::Color32 = egui::Color32::from_rgb(236, 107, 107);
-const PURPLE: egui::Color32 = egui::Color32::from_rgb(165, 123, 255);
-const PANEL_DEEP: egui::Color32 = egui::Color32::from_rgb(10, 15, 23);
-const INK: egui::Color32 = egui::Color32::from_rgb(8, 12, 20);
+const BG: egui::Color32 = egui::Color32::from_rgb(5, 9, 16);
+const SIDEBAR: egui::Color32 = egui::Color32::from_rgb(7, 12, 22);
+const CARD: egui::Color32 = egui::Color32::from_rgb(12, 20, 34);
+const CARD_SOFT: egui::Color32 = egui::Color32::from_rgb(16, 27, 45);
+const STROKE: egui::Color32 = egui::Color32::from_rgb(28, 46, 72);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(235, 243, 255);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(128, 150, 181);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(56, 189, 248);
+const ACCENT_DIM: egui::Color32 = egui::Color32::from_rgb(24, 91, 130);
+const GOOD: egui::Color32 = egui::Color32::from_rgb(52, 211, 153);
+const WARN: egui::Color32 = egui::Color32::from_rgb(251, 191, 36);
+const DANGER: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
+const PURPLE: egui::Color32 = egui::Color32::from_rgb(167, 139, 250);
+const PANEL_DEEP: egui::Color32 = egui::Color32::from_rgb(4, 8, 14);
+const INK: egui::Color32 = egui::Color32::from_rgb(3, 10, 18);
 
 const HISTORY_CAP: usize = 120;
 const HISTORY_INTERVAL_MS: u64 = 500;
@@ -647,7 +647,10 @@ fn setup_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG;
-    visuals.window_fill = BG;
+    visuals.window_fill = CARD;
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, STROKE);
+    visuals.extreme_bg_color = PANEL_DEEP;
+    visuals.faint_bg_color = egui::Color32::from_rgb(12, 22, 38);
     visuals.override_text_color = Some(TEXT);
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, STROKE);
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
@@ -655,22 +658,22 @@ fn setup_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
-    visuals.widgets.inactive.bg_fill = CARD_SOFT;
-    visuals.widgets.inactive.weak_bg_fill = CARD_SOFT;
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(15, 27, 45);
+    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(15, 27, 45);
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, STROKE);
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(34, 49, 72);
-    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(34, 49, 72);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(20, 40, 66);
+    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(20, 40, 66);
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(42, 62, 92);
-    visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(42, 62, 92);
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(24, 56, 90);
+    visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(24, 56, 90);
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
     visuals.selection.bg_fill = ACCENT_DIM;
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     ctx.set_visuals(visuals);
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = egui::vec2(14.0, 7.0);
-    style.spacing.interact_size.y = 32.0;
+    style.spacing.item_spacing = egui::vec2(10.0, 10.0);
+    style.spacing.button_padding = egui::vec2(16.0, 8.0);
+    style.spacing.interact_size.y = 34.0;
     ctx.set_style(style);
 }
 
@@ -1046,73 +1049,97 @@ fn gpu_offset_ranges(limits: Option<((i32, i32), (i32, i32))>) -> (i32, i32, i32
 // ---------------------------------------------------------------------------
 
 fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::group(ui.style())
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 75),
+    };
+    let shown = egui::Frame::group(ui.style())
         .fill(CARD)
         .stroke(egui::Stroke::new(1.0_f32, STROKE))
-        .corner_radius(12)
+        .corner_radius(14)
         .inner_margin(egui::Margin::same(16))
+        .shadow(shadow)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
-        })
-        .inner
-}
-
-fn sub_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        });
+    let rect = shown.response.rect;
+    let p = ui.painter();
+    p.rect_filled(
+        egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 18.0, rect.top() + 1.0),
+            egui::vec2(54.0, 2.0),
+        ),
+        egui::CornerRadius::same(1),
+        egui::Color32::from_rgba_unmultiplied(56, 189, 248, 120),
+    );
+    shown.inner
+}fn sub_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::group(ui.style())
         .fill(CARD_SOFT)
-        .stroke(egui::Stroke::new(1.0_f32, STROKE))
-        .corner_radius(10)
+        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(24, 40, 63)))
+        .corner_radius(11)
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
         })
         .inner
-}
-
-fn dot(ui: &mut egui::Ui, color: egui::Color32, size: f32) {
+}fn dot(ui: &mut egui::Ui, color: egui::Color32, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), size * 0.5, color);
-}
-
-fn pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
-    let bg = if color == GOOD {
-        egui::Color32::from_rgb(20, 48, 40)
-    } else if color == WARN {
-        egui::Color32::from_rgb(48, 36, 22)
-    } else if color == DANGER {
-        egui::Color32::from_rgb(48, 26, 32)
-    } else if color == ACCENT {
-        egui::Color32::from_rgb(22, 39, 64)
-    } else {
-        CARD
-    };
+    let p = ui.painter();
+    p.circle_filled(
+        rect.center(),
+        size * 0.85,
+        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 42),
+    );
+    p.circle_filled(rect.center(), size * 0.5, color);
+}fn pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    let [r, g, b, _] = color.to_array();
     egui::Frame::NONE
-        .fill(bg)
-        .stroke(egui::Stroke::new(1.0_f32, color))
-        .corner_radius(6)
+        .fill(egui::Color32::from_rgba_unmultiplied(r, g, b, 28))
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            egui::Color32::from_rgba_unmultiplied(r, g, b, 130),
+        ))
+        .corner_radius(7)
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(11.0).strong().color(color));
+            ui.label(
+                egui::RichText::new(text)
+                    .size(10.5)
+                    .strong()
+                    .color(color),
+            );
         });
-}
-
-fn card_header(ui: &mut egui::Ui, title: &str, right: Option<&str>, dot_color: egui::Color32) {
+}fn card_header(ui: &mut egui::Ui, title: &str, right: Option<&str>, dot_color: egui::Color32) {
     ui.horizontal(|ui| {
-        dot(ui, dot_color, 8.0);
-        ui.label(egui::RichText::new(title).size(15.0).strong().color(TEXT));
+        let (bar, _) = ui.allocate_exact_size(egui::vec2(4.0, 16.0), egui::Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(
+            bar.expand(2.0),
+            egui::CornerRadius::same(4),
+            egui::Color32::from_rgba_unmultiplied(
+                dot_color.r(),
+                dot_color.g(),
+                dot_color.b(),
+                38,
+            ),
+        );
+        p.rect_filled(bar, egui::CornerRadius::same(2), dot_color);
+        ui.add_space(1.0);
+        ui.label(egui::RichText::new(title).size(15.5).strong().color(TEXT));
         if let Some(r) = right {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new(r).size(11.0).color(MUTED));
             });
         }
     });
-}
-
-fn kv_row(ui: &mut egui::Ui, key: &str, value: &str, color: egui::Color32) {
+}fn kv_row(ui: &mut egui::Ui, key: &str, value: &str, color: egui::Color32) {
     let width = ui.available_width().max(80.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 23.0), egui::Sense::hover());
     let p = ui.painter();
     p.text(
         egui::pos2(rect.left(), rect.center().y),
@@ -1125,64 +1152,80 @@ fn kv_row(ui: &mut egui::Ui, key: &str, value: &str, color: egui::Color32) {
         egui::pos2(rect.right(), rect.center().y),
         egui::Align2::RIGHT_CENTER,
         value,
-        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(13.2),
         color,
     );
-}
-
-fn kv_block(ui: &mut egui::Ui, key: &str, value: &str, color: egui::Color32) {
+}fn kv_block(ui: &mut egui::Ui, key: &str, value: &str, color: egui::Color32) {
     ui.label(egui::RichText::new(key).size(11.5).color(MUTED));
     ui.label(egui::RichText::new(value).size(14.0).color(color));
 }
 
 fn progress(ui: &mut egui::Ui, frac: f32, color: egui::Color32, height: f32) {
     let width = ui.available_width().max(40.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let cr = egui::CornerRadius::same((height * 0.5).round() as u8);
+    let h = height.max(6.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
+    let cr = egui::CornerRadius::same((h * 0.5).round() as u8);
     let p = ui.painter();
-    p.rect_filled(rect, cr, CARD_SOFT);
+    p.rect_filled(rect, cr, PANEL_DEEP);
+    p.rect_stroke(
+        rect,
+        cr,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(20, 36, 58)),
+        egui::StrokeKind::Inside,
+    );
     let f = frac.clamp(0.0, 1.0);
     if f > 0.005 {
-        let fw = (width * f).max(height).min(width);
-        let fill_rect = egui::Rect::from_min_size(rect.min, egui::vec2(fw, height));
+        let fw = (width * f).max(h).min(width);
+        let fill_rect = egui::Rect::from_min_size(rect.min, egui::vec2(fw, h));
         p.rect_filled(fill_rect, cr, color);
+        let hi = egui::Rect::from_min_size(
+            egui::pos2(fill_rect.left() + 2.0, fill_rect.top() + 1.0),
+            egui::vec2((fw - 4.0).max(0.0), (h * 0.34).max(1.0)),
+        );
+        if hi.width() > 0.0 {
+            p.rect_filled(
+                hi,
+                egui::CornerRadius::same(1),
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+            );
+        }
     }
-}
-
-fn chip(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
+}fn chip(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
     let rt = if active {
         egui::RichText::new(text).size(13.0).strong().color(INK)
     } else {
-        egui::RichText::new(text).size(13.0).color(TEXT)
+        egui::RichText::new(text).size(13.0).strong().color(TEXT)
     };
     let mut btn = egui::Button::new(rt)
-        .corner_radius(8)
-        .min_size(egui::vec2(0.0, 30.0));
+        .corner_radius(9)
+        .min_size(egui::vec2(0.0, 31.0));
     if active {
-        btn = btn.fill(ACCENT).stroke(egui::Stroke::new(1.0_f32, ACCENT));
+        btn = btn
+            .fill(ACCENT)
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(145, 225, 255)));
+    } else {
+        btn = btn
+            .fill(CARD_SOFT)
+            .stroke(egui::Stroke::new(1.0_f32, STROKE));
     }
     ui.add(btn)
-}
-
-fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+}fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(egui::RichText::new(text).size(13.0).strong().color(INK))
+        egui::Button::new(egui::RichText::new(text).size(13.5).strong().color(INK))
             .fill(ACCENT)
-            .stroke(egui::Stroke::new(1.0_f32, ACCENT))
-            .corner_radius(8)
-            .min_size(egui::vec2(0.0, 32.0)),
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(145, 225, 255)))
+            .corner_radius(10)
+            .min_size(egui::vec2(0.0, 34.0)),
     )
-}
-
-fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+}fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(egui::RichText::new(text).size(13.0).color(TEXT))
-            .corner_radius(8)
-            .min_size(egui::vec2(0.0, 32.0)),
+        egui::Button::new(egui::RichText::new(text).size(13.0).strong().color(TEXT))
+            .fill(CARD_SOFT)
+            .stroke(egui::Stroke::new(1.0_f32, STROKE))
+            .corner_radius(10)
+            .min_size(egui::vec2(0.0, 34.0)),
     )
-}
-
-fn kpi_width(ui: &egui::Ui, cols: usize) -> f32 {
+}fn kpi_width(ui: &egui::Ui, cols: usize) -> f32 {
     let avail = ui.available_width();
     let gap = 8.0 * (cols as f32 - 1.0);
     ((avail - gap) / cols as f32 - 31.0).max(96.0)
@@ -1196,7 +1239,7 @@ fn click_card<R>(
 ) -> (bool, R) {
     let (fill, stroke) = if active {
         (
-            egui::Color32::from_rgb(22, 39, 64),
+            egui::Color32::from_rgb(14, 40, 68),
             egui::Stroke::new(1.0_f32, ACCENT),
         )
     } else {
@@ -1205,7 +1248,7 @@ fn click_card<R>(
     let inner = egui::Frame::group(ui.style())
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(12)
+        .corner_radius(14)
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1215,15 +1258,13 @@ fn click_card<R>(
     if resp.hovered() && !active {
         ui.painter().rect_stroke(
             inner.response.rect,
-            egui::CornerRadius::same(12),
-            egui::Stroke::new(1.0_f32, ACCENT_DIM),
+            egui::CornerRadius::same(14),
+            egui::Stroke::new(1.0_f32, ACCENT),
             egui::StrokeKind::Inside,
         );
     }
     (resp.clicked(), inner.inner)
-}
-
-fn kpi_tile(
+}fn kpi_tile(
     ui: &mut egui::Ui,
     width: f32,
     label: &str,
@@ -1231,23 +1272,30 @@ fn kpi_tile(
     sub: &str,
     color: egui::Color32,
 ) {
-    egui::Frame::group(ui.style())
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 5],
+        blur: 16,
+        spread: 0,
+        color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 65),
+    };
+    let shown = egui::Frame::group(ui.style())
         .fill(CARD)
         .stroke(egui::Stroke::new(1.0_f32, STROKE))
-        .corner_radius(12)
+        .corner_radius(14)
         .inner_margin(egui::Margin::same(14))
+        .shadow(shadow)
         .show(ui, |ui| {
             ui.set_min_width(width);
             ui.set_max_width(width);
-            ui.set_min_height(64.0);
-            ui.set_max_height(64.0);
+            ui.set_min_height(68.0);
+            ui.set_max_height(68.0);
             ui.vertical(|ui| {
                 ui.add(
                     egui::Label::new(egui::RichText::new(label).size(12.0).color(MUTED))
                         .truncate(),
                 );
                 ui.add_space(1.0);
-                let value_size = if value.chars().count() > 9 { 20.0 } else { 24.0 };
+                let value_size = if value.chars().count() > 9 { 21.0 } else { 26.0 };
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(value)
@@ -1263,9 +1311,28 @@ fn kpi_tile(
                 );
             });
         });
-}
-
-fn sparkline_card(
+    let rect = shown.response.rect;
+    let p = ui.painter();
+    let [r, g, b, _] = color.to_array();
+    p.rect_filled(
+        egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 14.0, rect.top() + 1.0),
+            egui::vec2(46.0, 2.0),
+        ),
+        egui::CornerRadius::same(1),
+        color,
+    );
+    p.circle_filled(
+        egui::pos2(rect.right() - 15.0, rect.top() + 15.0),
+        6.0,
+        egui::Color32::from_rgba_unmultiplied(r, g, b, 35),
+    );
+    p.circle_filled(
+        egui::pos2(rect.right() - 15.0, rect.top() + 15.0),
+        2.5,
+        color,
+    );
+}fn sparkline_card(
     ui: &mut egui::Ui,
     title: &str,
     unit: &str,
@@ -1276,8 +1343,8 @@ fn sparkline_card(
     let inner_w = (outer_w - 26.0).max(80.0);
     egui::Frame::group(ui.style())
         .fill(CARD_SOFT)
-        .stroke(egui::Stroke::new(1.0_f32, STROKE))
-        .corner_radius(10)
+        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(24, 40, 63)))
+        .corner_radius(11)
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(inner_w);
@@ -1300,13 +1367,19 @@ fn sparkline_card(
                         Some(v) => format!("{v:.0}{unit}"),
                         None => "—".into(),
                     };
-                    ui.label(egui::RichText::new(cur_txt).size(15.0).strong().color(color));
+                    ui.label(egui::RichText::new(cur_txt).size(16.0).strong().color(color));
                 });
             });
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(inner_w, 56.0), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(inner_w, 58.0), egui::Sense::hover());
             let p = ui.painter().clone();
-            p.rect_filled(rect, egui::CornerRadius::same(6), PANEL_DEEP);
-            let grid = egui::Color32::from_rgb(24, 34, 50);
+            p.rect_filled(rect, egui::CornerRadius::same(8), PANEL_DEEP);
+            p.rect_stroke(
+                rect,
+                egui::CornerRadius::same(8),
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(18, 34, 56)),
+                egui::StrokeKind::Inside,
+            );
+            let grid = egui::Color32::from_rgba_unmultiplied(80, 140, 210, 22);
             for i in 1..3 {
                 let y = rect.top() + rect.height() * i as f32 / 3.0;
                 p.line_segment(
@@ -1339,14 +1412,14 @@ fn sparkline_card(
                     color.r(),
                     color.g(),
                     color.b(),
-                    34,
+                    44,
                 );
                 for seg in pts.windows(2) {
                     let y = seg[0].y.max(seg[1].y);
                     p.rect_filled(
                         egui::Rect::from_min_max(
                             egui::pos2(seg[0].x, y),
-                            egui::pos2(seg[1].x + 0.5, rect.bottom() - 1.0),
+                            egui::pos2(seg[1].x + 0.5, rect.bottom() - 2.0),
                         ),
                         egui::CornerRadius::same(0),
                         fill,
@@ -1356,6 +1429,11 @@ fn sparkline_card(
                     p.line_segment([seg[0], seg[1]], egui::Stroke::new(2.0_f32, color));
                 }
                 if let Some(last) = pts.last() {
+                    p.circle_filled(
+                        *last,
+                        6.0,
+                        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 48),
+                    );
                     p.circle_filled(*last, 3.0, color);
                 }
             } else {
@@ -1380,9 +1458,7 @@ fn sparkline_card(
             };
             ui.label(egui::RichText::new(cap).size(11.0).color(MUTED));
         });
-}
-
-fn curve_duty(points: &[FanPoint; 4], t: f32) -> f32 {
+}fn curve_duty(points: &[FanPoint; 4], t: f32) -> f32 {
     let p: Vec<(f32, f32)> = points
         .iter()
         .map(|q| (q.temp as f32, q.duty as f32))
@@ -1519,99 +1595,189 @@ fn fan_table_rows(ui: &mut egui::Ui, title: &str, table: &FanTable, color: egui:
 
 impl App {
     fn sidebar(&mut self, ui: &mut egui::Ui, s: &EcSnapshot) {
-        ui.label(egui::RichText::new("CLEVO").size(26.0).strong().color(ACCENT));
+        ui.horizontal(|ui| {
+            let (logo, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+            let p = ui.painter().clone();
+            p.rect_filled(
+                logo.expand(3.0),
+                egui::CornerRadius::same(13),
+                egui::Color32::from_rgba_unmultiplied(56, 189, 248, 24),
+            );
+            p.rect_filled(logo, egui::CornerRadius::same(11), egui::Color32::from_rgb(11, 29, 50));
+            p.rect_stroke(
+                logo,
+                egui::CornerRadius::same(11),
+                egui::Stroke::new(1.5_f32, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            p.text(
+                logo.center(),
+                egui::Align2::CENTER_CENTER,
+                "C",
+                egui::FontId::proportional(24.0),
+                ACCENT,
+            );
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new("CLEVO").size(20.0).strong().color(TEXT));
+                ui.label(
+                    egui::RichText::new("GAMING CONTROL")
+                        .size(8.5)
+                        .strong()
+                        .color(ACCENT),
+                );
+            });
+        });
+        ui.add_space(4.0);
         ui.label(
-            egui::RichText::new("CONTROL CENTER")
-                .size(10.5)
-                .strong()
-                .color(TEXT),
-        );
-        ui.label(
-            egui::RichText::new("T1000 硬件控制中心")
-                .size(12.0)
+            egui::RichText::new("T1000 · 硬件控制中心")
+                .size(11.0)
                 .color(MUTED),
         );
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(8.0);
-        ui.scope(|ui| {
-            let v = ui.visuals_mut();
-            v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-            v.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
-            v.widgets.inactive.bg_stroke = egui::Stroke::new(0.0_f32, egui::Color32::TRANSPARENT);
-            v.widgets.hovered.weak_bg_fill = CARD;
-            v.widgets.hovered.bg_fill = CARD;
-            v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, STROKE);
-            for page in PAGES {
+        ui.add_space(10.0);
+        let (line, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().rect_filled(line, egui::CornerRadius::same(0), STROKE);
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(line.min, egui::vec2(line.width() * 0.36, 1.0)),
+            egui::CornerRadius::same(0),
+            ACCENT,
+        );
+        ui.add_space(10.0);
+
+        let groups: &[(&str, &[Page])] = &[
+            ("监控", &[Page::Overview]),
+            (
+                "性能",
+                &[Page::Power, Page::Tuning, Page::Gpu, Page::Cooling],
+            ),
+            (
+                "外设",
+                &[Page::Keyboard, Page::Display, Page::Audio, Page::Network],
+            ),
+            ("系统", &[Page::Hardware, Page::Diagnostics]),
+        ];
+        for (gi, (group, pages)) in groups.iter().enumerate() {
+            if gi > 0 {
+                ui.add_space(8.0);
+            }
+            ui.label(
+                egui::RichText::new(*group)
+                    .size(10.5)
+                    .strong()
+                    .color(egui::Color32::from_rgb(84, 116, 154)),
+            );
+            ui.add_space(1.0);
+            for &page in *pages {
                 let selected = self.page == page;
-                let text_color = if selected {
-                    egui::Color32::WHITE
-                } else {
-                    MUTED
-                };
-                let mut btn = egui::Button::new(
-                    egui::RichText::new(format!("    {}", page.title()))
-                        .size(14.0)
-                        .color(text_color),
-                )
-                .min_size(egui::vec2(ui.available_width(), 38.0))
-                .corner_radius(10);
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 34.0),
+                    egui::Sense::click(),
+                );
+                let hovered = resp.hovered();
+                let p = ui.painter().clone();
                 if selected {
-                    btn = btn
-                        .fill(egui::Color32::from_rgb(24, 43, 71))
-                        .stroke(egui::Stroke::new(1.0_f32, ACCENT_DIM));
-                }
-                let resp = ui.add(btn);
-                let cy = resp.rect.center().y;
-                if selected {
+                    p.rect_filled(
+                        rect,
+                        egui::CornerRadius::same(9),
+                        egui::Color32::from_rgb(13, 41, 68),
+                    );
+                    p.rect_stroke(
+                        rect,
+                        egui::CornerRadius::same(9),
+                        egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgba_unmultiplied(56, 189, 248, 150),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
                     let bar = egui::Rect::from_min_size(
-                        egui::pos2(resp.rect.left() + 2.0, cy - 9.0),
+                        egui::pos2(rect.left() + 1.0, rect.center().y - 9.0),
                         egui::vec2(3.0, 18.0),
                     );
-                    ui.painter()
-                        .rect_filled(bar, egui::CornerRadius::same(2), ACCENT);
+                    p.rect_filled(bar, egui::CornerRadius::same(2), ACCENT);
+                    p.circle_filled(
+                        egui::pos2(rect.left() + 17.0, rect.center().y),
+                        5.0,
+                        egui::Color32::from_rgba_unmultiplied(56, 189, 248, 55),
+                    );
+                    p.circle_filled(
+                        egui::pos2(rect.left() + 17.0, rect.center().y),
+                        2.4,
+                        ACCENT,
+                    );
+                } else if hovered {
+                    p.rect_filled(
+                        rect,
+                        egui::CornerRadius::same(9),
+                        egui::Color32::from_rgb(13, 24, 40),
+                    );
+                    p.circle_filled(
+                        egui::pos2(rect.left() + 17.0, rect.center().y),
+                        2.2,
+                        egui::Color32::from_rgb(76, 112, 152),
+                    );
                 } else {
-                    ui.painter()
-                        .circle_filled(egui::pos2(resp.rect.left() + 15.0, cy), 2.5, MUTED);
+                    p.circle_filled(
+                        egui::pos2(rect.left() + 17.0, rect.center().y),
+                        1.8,
+                        egui::Color32::from_rgb(52, 76, 106),
+                    );
                 }
+                p.text(
+                    egui::pos2(rect.left() + 31.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    page.title(),
+                    egui::FontId::proportional(13.5),
+                    if selected {
+                        egui::Color32::WHITE
+                    } else if hovered {
+                        TEXT
+                    } else {
+                        MUTED
+                    },
+                );
                 if resp.clicked() {
                     self.page = page;
                 }
             }
-        });
+        }
+
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.label(
                 egui::RichText::new("v0.3.1 · PawnIO + CLEVO WMI")
-                    .size(11.0)
-                    .color(MUTED),
+                    .size(10.0)
+                    .color(egui::Color32::from_rgb(84, 108, 140)),
             );
             ui.add_space(6.0);
-            if self.elevated {
-                ui.label(
-                    egui::RichText::new("管理员权限 · PawnIO 就绪")
-                        .size(11.0)
-                        .color(MUTED),
-                );
-            } else {
-                ui.label(
-                    egui::RichText::new("未提权 · 请以管理员身份运行")
-                        .size(11.0)
-                        .color(WARN),
-                );
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let (txt, col) = if s.available {
-                    ("EC 已连接", GOOD)
-                } else {
-                    ("EC 未连接", WARN)
-                };
-                dot(ui, col, 8.0);
-                ui.label(egui::RichText::new(txt).size(12.0).strong().color(col));
-            });
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(2.0);
+            egui::Frame::NONE
+                .fill(CARD_SOFT)
+                .stroke(egui::Stroke::new(1.0_f32, STROKE))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (txt, col) = if s.available {
+                            ("EC LINK", GOOD)
+                        } else {
+                            ("EC OFFLINE", WARN)
+                        };
+                        dot(ui, col, 8.0);
+                        ui.label(egui::RichText::new(txt).size(11.5).strong().color(col));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(egui::RichText::new("PAWNIO").size(9.0).color(MUTED));
+                        });
+                    });
+                    ui.add_space(1.0);
+                    let (txt, col) = if self.elevated {
+                        ("管理员权限已启用", GOOD)
+                    } else {
+                        ("未提权 · 请以管理员身份运行", WARN)
+                    };
+                    ui.label(egui::RichText::new(txt).size(10.5).color(col));
+                });
+            ui.add_space(4.0);
         });
     }
 
@@ -6921,10 +7087,11 @@ impl eframe::App for App {
         let tx = self.tx.clone();
         let side_frame = egui::Frame::NONE
             .fill(SIDEBAR)
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(18, 32, 52)))
             .inner_margin(egui::Margin::same(14));
         egui::SidePanel::left("clevo_sidebar")
             .resizable(false)
-            .exact_width(196.0)
+            .exact_width(206.0)
             .frame(side_frame)
             .show_separator_line(false)
             .show(ctx, |ui| {
@@ -6933,13 +7100,62 @@ impl eframe::App for App {
 
         let panel = egui::Frame::central_panel(&ctx.style())
             .fill(BG)
-            .inner_margin(egui::Margin::same(20));
+            .inner_margin(egui::Margin::same(22));
         egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
+            // Subtle tech grid + ambient glow behind the page content.
+            let bg = ui.max_rect();
+            let painter = ui.painter().clone();
+            painter.rect_filled(bg, egui::CornerRadius::same(0), BG);
+            let grid_col = egui::Color32::from_rgba_unmultiplied(70, 130, 200, 8);
+            let step = 44.0;
+            let mut x = bg.left();
+            while x < bg.right() {
+                painter.line_segment(
+                    [
+                        egui::pos2(x, bg.top()),
+                        egui::pos2(x, bg.bottom()),
+                    ],
+                    egui::Stroke::new(1.0_f32, grid_col),
+                );
+                x += step;
+            }
+            let mut y = bg.top();
+            while y < bg.bottom() {
+                painter.line_segment(
+                    [
+                        egui::pos2(bg.left(), y),
+                        egui::pos2(bg.right(), y),
+                    ],
+                    egui::Stroke::new(1.0_f32, grid_col),
+                );
+                y += step;
+            }
+            painter.circle_filled(
+                egui::pos2(bg.right() - 50.0, bg.top() + 10.0),
+                270.0,
+                egui::Color32::from_rgba_unmultiplied(26, 120, 200, 22),
+            );
+            painter.circle_filled(
+                egui::pos2(bg.left() + 60.0, bg.bottom() - 20.0),
+                240.0,
+                egui::Color32::from_rgba_unmultiplied(120, 70, 230, 13),
+            );
+
             ui.horizontal(|ui| {
+                let (bar, _) =
+                    ui.allocate_exact_size(egui::vec2(4.0, 42.0), egui::Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(
+                    bar.expand(2.0),
+                    egui::CornerRadius::same(4),
+                    egui::Color32::from_rgba_unmultiplied(56, 189, 248, 32),
+                );
+                p.rect_filled(bar, egui::CornerRadius::same(3), ACCENT);
+                ui.add_space(2.0);
                 ui.vertical(|ui| {
                     ui.label(
                         egui::RichText::new(self.page.title())
-                            .size(22.0)
+                            .size(25.0)
                             .strong()
                             .color(TEXT),
                     );
@@ -6951,31 +7167,93 @@ impl eframe::App for App {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if pending {
-                        ui.spinner();
-                        ui.label(egui::RichText::new("正在应用…").size(12.0).color(MUTED));
+                        egui::Frame::NONE
+                            .fill(CARD_SOFT)
+                            .stroke(egui::Stroke::new(1.0_f32, STROKE))
+                            .corner_radius(9)
+                            .inner_margin(egui::Margin::symmetric(12, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        egui::RichText::new("正在应用…")
+                                            .size(12.0)
+                                            .color(MUTED),
+                                    );
+                                });
+                            });
                     } else if let Some(m) = &message {
                         let color = if error { WARN } else { GOOD };
-                        dot(ui, color, 8.0);
-                        ui.label(egui::RichText::new(m).size(12.0).strong().color(color));
+                        let [r, g, b, _] = color.to_array();
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgba_unmultiplied(r, g, b, 22))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgba_unmultiplied(r, g, b, 130),
+                            ))
+                            .corner_radius(9)
+                            .inner_margin(egui::Margin::symmetric(12, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    dot(ui, color, 8.0);
+                                    ui.label(
+                                        egui::RichText::new(m)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(color),
+                                    );
+                                });
+                            });
                     } else {
                         let (txt, col) = if snapshot.available {
                             ("EC 在线", GOOD)
                         } else {
                             ("EC 离线", WARN)
                         };
-                        ui.label(egui::RichText::new(txt).size(12.0).color(col));
-                        dot(ui, col, 8.0);
+                        egui::Frame::NONE
+                            .fill(CARD_SOFT)
+                            .stroke(egui::Stroke::new(1.0_f32, STROKE))
+                            .corner_radius(9)
+                            .inner_margin(egui::Margin::symmetric(12, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    dot(ui, col, 8.0);
+                                    ui.label(
+                                        egui::RichText::new(txt)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(col),
+                                    );
+                                });
+                            });
                     }
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             let (sep_rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), 1.0),
+                egui::vec2(ui.available_width(), 2.0),
                 egui::Sense::hover(),
             );
-            ui.painter()
-                .rect_filled(sep_rect, egui::CornerRadius::same(0), STROKE);
-            ui.add_space(10.0);
+            ui.painter().rect_filled(
+                sep_rect,
+                egui::CornerRadius::same(0),
+                STROKE,
+            );
+            let aw = (sep_rect.width() * 0.16).clamp(70.0, 180.0);
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(sep_rect.min, egui::vec2(aw, 2.0)),
+                egui::CornerRadius::same(1),
+                ACCENT,
+            );
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(sep_rect.left() + aw * 0.15, sep_rect.top()),
+                    egui::vec2(aw * 0.35, 2.0),
+                ),
+                egui::CornerRadius::same(1),
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 140),
+            );
+            ui.add_space(12.0);
 
             let content_width = (ui.available_width() - 14.0).max(240.0);
             egui::ScrollArea::vertical()
