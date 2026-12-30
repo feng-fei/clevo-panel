@@ -7130,16 +7130,22 @@ impl eframe::App for App {
                 );
                 y += step;
             }
-            painter.circle_filled(
-                egui::pos2(bg.right() - 50.0, bg.top() + 10.0),
-                270.0,
-                egui::Color32::from_rgba_unmultiplied(26, 120, 200, 22),
-            );
-            painter.circle_filled(
-                egui::pos2(bg.left() + 60.0, bg.bottom() - 20.0),
-                240.0,
-                egui::Color32::from_rgba_unmultiplied(120, 70, 230, 13),
-            );
+            let glow_center = egui::pos2(bg.right() + 30.0, bg.top() - 40.0);
+            for (radius, alpha) in [(360.0_f32, 3u8), (300.0, 4), (240.0, 5), (180.0, 6), (110.0, 8)] {
+                painter.circle_filled(
+                    glow_center,
+                    radius,
+                    egui::Color32::from_rgba_unmultiplied(30, 130, 220, alpha),
+                );
+            }
+            let glow_center2 = egui::pos2(bg.left() - 40.0, bg.bottom() + 20.0);
+            for (radius, alpha) in [(300.0_f32, 2u8), (220.0, 3), (150.0, 4), (90.0, 5)] {
+                painter.circle_filled(
+                    glow_center2,
+                    radius,
+                    egui::Color32::from_rgba_unmultiplied(120, 70, 230, alpha),
+                );
+            }
 
             ui.horizontal(|ui| {
                 let (bar, _) =
